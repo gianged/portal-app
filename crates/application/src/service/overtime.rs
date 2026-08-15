@@ -45,7 +45,8 @@ impl OvertimeService {
     /// plus these would exceed the policy cap. Emits `OvertimeRequested`.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not active, `Conflict` if the monthly cap would be exceeded, or a repository / event error if a backend is unavailable.
+    /// Returns `Forbidden` if the actor is not active, `Conflict` if the monthly
+    /// cap would be exceeded, or a repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn create(&self, actor: UserId, cmd: CreateOvertimeCommand) -> Result<Overtime> {
         self.perms.require_active(actor).await?;
@@ -88,11 +89,32 @@ impl OvertimeService {
         Ok(overtime)
     }
 
+    async fn emit_decided(&self, overtime: &Overtime, actor: UserId, now: OffsetDateTime) {
+        self.events
+            .emit(DomainEvent::OvertimeDecided {
+                overtime_id: overtime.id,
+                requester: overtime.requester_user_id,
+                status: overtime.status,
+                actor,
+                at: now,
+            })
+            .await;
+    }
+
+    async fn load(&self, id: OvertimeId) -> Result<Overtime> {
+        self.overtimes
+            .find_by_id(id)
+            .await?
+            .ok_or(Error::NotFound("overtime"))
+    }
+
     /// Leader's decision. Approving advances the request to await HR. Emits
     /// `OvertimeDecided`.
     ///
     /// # Errors
-    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor does not lead the requester's group, `Transition` if the request is not pending, or a repository / event error if a backend is unavailable.
+    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor
+    /// does not lead the requester's group, `Transition` if the request is not
+    /// pending, or a repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, id = ?id))]
     pub async fn leader_decide(
         &self,
@@ -118,7 +140,9 @@ impl OvertimeService {
     /// HR's decision on a leader-approved request. Emits `OvertimeDecided`.
     ///
     /// # Errors
-    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor is not HR, `Conflict` if it is not awaiting HR, `Transition` for an illegal move, or a repository / event error if a backend is unavailable.
+    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor is
+    /// not HR, `Conflict` if it is not awaiting HR, `Transition` for an illegal
+    /// move, or a repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, id = ?id))]
     pub async fn hr_decide(
         &self,
@@ -145,7 +169,9 @@ impl OvertimeService {
     /// Requester cancels their own non-terminal request. Emits `OvertimeCancelled`.
     ///
     /// # Errors
-    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor is not the requester, `Transition` if the request is terminal, or a repository / event error if a backend is unavailable.
+    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor is
+    /// not the requester, `Transition` if the request is terminal, or a
+    /// repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, id = ?id))]
     pub async fn cancel(&self, actor: UserId, id: OvertimeId) -> Result<Overtime> {
         let mut overtime = self.load(id).await?;
@@ -168,7 +194,7 @@ impl OvertimeService {
     /// The actor's own requests with a `work_date` in `[from, to]`.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not active, or a repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not active, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn list_mine(&self, actor: UserId, from: Date, to: Date) -> Result<Vec<Overtime>> {
         self.perms.require_active(actor).await?;
@@ -178,7 +204,8 @@ impl OvertimeService {
     /// Pending requests in a group the actor leads.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not the group's leader, or a repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not the group's leader, or a
+    /// repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, group = ?group))]
     pub async fn list_leader_queue(&self, actor: UserId, group: GroupId) -> Result<Vec<Overtime>> {
         self.perms.require_group_leader(actor, group).await?;
@@ -188,29 +215,10 @@ impl OvertimeService {
     /// Leader-approved requests awaiting an HR decision.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not HR, or a repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not HR, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn list_hr_queue(&self, actor: UserId) -> Result<Vec<Overtime>> {
         self.perms.require_hr(actor).await?;
         Ok(self.overtimes.list_pending_for_hr().await?)
-    }
-
-    async fn emit_decided(&self, overtime: &Overtime, actor: UserId, now: OffsetDateTime) {
-        self.events
-            .emit(DomainEvent::OvertimeDecided {
-                overtime_id: overtime.id,
-                requester: overtime.requester_user_id,
-                status: overtime.status,
-                actor,
-                at: now,
-            })
-            .await;
-    }
-
-    async fn load(&self, id: OvertimeId) -> Result<Overtime> {
-        self.overtimes
-            .find_by_id(id)
-            .await?
-            .ok_or(Error::NotFound("overtime"))
     }
 }

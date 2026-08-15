@@ -12,8 +12,7 @@ use uuid::Uuid;
 
 pub async fn propagate(req: Request, next: Next) -> Response {
     let id = Uuid::now_v7();
-    // `user_id` is declared empty here and filled by the auth layer once the
-    // caller is known, so every log line under the request carries who + what.
+    // `user_id` empty until the auth layer fills it, so every log line carries who + what
     let span = tracing::info_span!(
         "http",
         request_id = %id,

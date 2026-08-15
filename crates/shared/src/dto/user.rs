@@ -4,6 +4,7 @@ use time::OffsetDateTime;
 use crate::dto::{
     group::GroupRole,
     ids::{GroupId, UserId},
+    wire_enum,
 };
 
 /// Synthetic display role shown in the UI. This is a presentation flattening of
@@ -54,40 +55,12 @@ impl UserStatus {
     }
 }
 
-/// Org-wide identity. Mirrors `domain::model::SystemRole` (IT is not here; IT
-/// staff are members of the `GroupKind::It` group).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SystemRole {
-    Director,
-    Hr,
-}
-
-impl SystemRole {
-    /// Every variant, for building select options.
-    pub const ALL: [Self; 2] = [Self::Director, Self::Hr];
-
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Director => "Director",
-            Self::Hr => "HR",
-        }
-    }
-
-    /// Canonical wire string (the serde `snake_case` tag).
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Director => "director",
-            Self::Hr => "hr",
-        }
-    }
-
-    /// Parses a wire string produced by [`Self::as_str`].
-    #[must_use]
-    pub fn from_wire(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|v| v.as_str() == s)
+wire_enum! {
+    /// Org-wide identity. Mirrors `domain::model::SystemRole` (IT is not here; IT
+    /// staff are members of the `GroupKind::It` group).
+    SystemRole {
+        Director => "director" | "Director",
+        Hr => "hr" | "HR",
     }
 }
 
@@ -198,16 +171,5 @@ mod tests {
         let json = serde_json::to_string(&UserRole::GroupSubLeader).unwrap();
         let back: UserRole = serde_json::from_str(&json).unwrap();
         assert_eq!(back, UserRole::GroupSubLeader);
-    }
-
-    #[test]
-    fn system_role_wire_helpers_match_serde() {
-        for role in SystemRole::ALL {
-            assert_eq!(
-                serde_json::to_string(&role).unwrap(),
-                format!("\"{}\"", role.as_str())
-            );
-            assert_eq!(SystemRole::from_wire(role.as_str()), Some(role));
-        }
     }
 }

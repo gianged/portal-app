@@ -19,6 +19,7 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, radius, space, typography};
 use crate::util::format;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::Invalidate;
 
 fn payload_icon(p: &NotificationPayloadDto) -> IconName {
     match p {
@@ -92,80 +93,10 @@ fn payload_summary(p: &NotificationPayloadDto) -> String {
     }
 }
 
-#[component]
-pub fn InboxIndex() -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let notifications = use_context::<NotificationsState>().expect("NotificationsState context");
-    let navigate = hooks::use_navigate();
-
-    let unread_only = RwSignal::new(false);
-    let items: Loadable<Vec<NotificationDto>> = Loadable::new();
-    let reload = RwSignal::new(0u32);
-
-    Effect::new(move |_| {
-        let _ = reload.get();
-        load::load(items, api::list(unread_only.get(), 50));
-    });
-
-    let mark_all = Callback::new(move |_| {
-        task::spawn_local(async move {
-            match api::mark_read(Vec::new()).await {
-                Ok(()) => {
-                    toast.success("All caught up");
-                    reload.update(|n| *n += 1);
-                    // Badge refresh only after the mark-read committed.
-                    if let Ok(c) = api::unread_count().await {
-                        notifications.set_unread(c);
-                    }
-                }
-                Err(e) => toast.error_from(&e),
-            }
-        });
-    });
-
-    let seg = move |label: &'static str, val: bool| {
-        let active = Signal::derive(move || unread_only.get() == val);
-        let on_click = Callback::new(move |_| unread_only.set(val));
-        view! { <SegmentedItem active=active on_click=on_click>{label}</SegmentedItem> }
-    };
-
-    view! {
-        <Stack gap=Gap::Lg>
-            <Cluster gap=Gap::Sm justify="space-between".to_string()>
-                <Segmented>
-                    {seg("All", false)}
-                    {seg("Unread", true)}
-                </Segmented>
-                <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm on_click=mark_all>
-                    "Mark all read"
-                </Button>
-            </Cluster>
-            <Card>
-                <Stack gap=Gap::Sm>
-                    {ui::section_heading("Inbox")}
-                    {move || match items.get() {
-                        None => load::note("Loading…"),
-                        Some(Err(e)) => load::load_error(&e),
-                        Some(Ok(list)) if list.is_empty() => view! {
-                            <EmptyState icon=IconName::Inbox title="Inbox zero" description="You have no notifications." />
-                        }.into_any(),
-                        Some(Ok(list)) => {
-                            let rows = list.iter().map(|n| {
-                                notification_row(n, navigate.clone(), reload, notifications)
-                            }).collect_view();
-                            view! { <div>{rows}</div> }.into_any()
-                        }
-                    }}
-                </Stack>
-            </Card>
-        </Stack>
-    }
-}
-
 fn notification_row(
     n: &NotificationDto,
     navigate: impl Fn(&str, NavigateOptions) + Clone + 'static,
-    reload: RwSignal<u32>,
+    reload: Invalidate,
     notifications: NotificationsState,
 ) -> AnyView {
     let icon = payload_icon(&n.payload);
@@ -216,7 +147,7 @@ fn notification_row(
             if let Ok(c) = api::unread_count().await {
                 notifications.set_unread(c);
             }
-            reload.update(|n| *n += 1);
+            reload.bump();
             if let Some(h) = href {
                 navigate(&h, NavigateOptions::default());
             }
@@ -238,4 +169,74 @@ fn notification_row(
         </div>
     }
     .into_any()
+}
+
+#[component]
+pub fn InboxIndex() -> impl IntoView {
+    let toast = use_context::<ToastState>().expect("ToastState context");
+    let notifications = use_context::<NotificationsState>().expect("NotificationsState context");
+    let navigate = hooks::use_navigate();
+
+    let unread_only = RwSignal::new(false);
+    let items: Loadable<Vec<NotificationDto>> = Loadable::new();
+    let reload = Invalidate::new();
+
+    Effect::new(move |_| {
+        let _ = reload.get();
+        load::load(items, api::list(unread_only.get(), 50));
+    });
+
+    let mark_all = Callback::new(move |_| {
+        task::spawn_local(async move {
+            match api::mark_read(Vec::new()).await {
+                Ok(()) => {
+                    toast.success("All caught up");
+                    reload.bump();
+                    // Badge refresh only after the mark-read committed.
+                    if let Ok(c) = api::unread_count().await {
+                        notifications.set_unread(c);
+                    }
+                }
+                Err(e) => toast.error_from(&e),
+            }
+        });
+    });
+
+    let seg = move |label: &'static str, val: bool| {
+        let active = Signal::derive(move || unread_only.get() == val);
+        let on_click = Callback::new(move |_| unread_only.set(val));
+        view! { <SegmentedItem active=active on_click=on_click>{label}</SegmentedItem> }
+    };
+
+    view! {
+        <Stack gap=Gap::Lg>
+            <Cluster gap=Gap::Sm justify="space-between".to_string()>
+                <Segmented>
+                    {seg("All", false)}
+                    {seg("Unread", true)}
+                </Segmented>
+                <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm on_click=mark_all>
+                    "Mark all read"
+                </Button>
+            </Cluster>
+            <Card>
+                <Stack gap=Gap::Sm>
+                    {ui::section_heading("Inbox")}
+                    {move || match items.get() {
+                        None => load::note("Loading…"),
+                        Some(Err(e)) => load::load_error(&e),
+                        Some(Ok(list)) if list.is_empty() => view! {
+                            <EmptyState icon=IconName::Inbox title="Inbox zero" description="You have no notifications." />
+                        }.into_any(),
+                        Some(Ok(list)) => {
+                            let rows = list.iter().map(|n| {
+                                notification_row(n, navigate.clone(), reload, notifications)
+                            }).collect_view();
+                            view! { <div>{rows}</div> }.into_any()
+                        }
+                    }}
+                </Stack>
+            </Card>
+        </Stack>
+    }
 }

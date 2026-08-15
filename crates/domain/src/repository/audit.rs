@@ -4,6 +4,8 @@ use uuid::Uuid;
 
 use crate::{error::RepositoryError, model::AuditLog};
 
+/// Append-only audit log. Entries are immutable once written, and `event_id`
+/// dedup makes an outbox redelivery idempotent.
 #[async_trait]
 pub trait AuditRepository: Send + Sync {
     /// Appends one entry keyed by the outbox `event_id` that produced it; a

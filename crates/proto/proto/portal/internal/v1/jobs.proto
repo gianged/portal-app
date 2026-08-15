@@ -10,7 +10,7 @@ service Jobs {
 }
 
 message EnqueueRequest {
-  // Logical queue name: "notifications" | "audit" | "emails".
+  // Logical queue name; domain::ports::job_queue::Queue is authoritative.
   string queue = 1;
   // Opaque payload bytes; the same JSON the direct apalis path persists.
   bytes payload = 2;

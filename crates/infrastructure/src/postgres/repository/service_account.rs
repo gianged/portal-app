@@ -12,6 +12,8 @@ use domain::{
 
 use crate::postgres::{enums::SqlServiceAccountStatus, mappers};
 
+/// [`ServiceAccountRepository`] over `auth.service_accounts`. Stores the key
+/// hash only; the `pak_*` secret is shown once at creation and never again.
 pub struct PgServiceAccountRepo {
     pool: PgPool,
 }

@@ -39,6 +39,31 @@ impl Theme {
     }
 }
 
+fn stored_theme() -> Option<Theme> {
+    let raw = web_sys::window()?
+        .local_storage()
+        .ok()??
+        .get_item(STORAGE_KEY)
+        .ok()??;
+    Theme::from_attr(&raw)
+}
+
+fn prefers_dark() -> bool {
+    web_sys::window()
+        .and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten())
+        .is_some_and(|mql| mql.matches())
+}
+
+fn initial_theme() -> Theme {
+    stored_theme().unwrap_or_else(|| {
+        if prefers_dark() {
+            Theme::Dark
+        } else {
+            Theme::Light
+        }
+    })
+}
+
 #[derive(Clone, Copy)]
 pub struct ThemeState {
     pub theme: RwSignal<Theme>,
@@ -81,29 +106,4 @@ pub fn apply_theme(theme: Theme) {
     if let Ok(Some(storage)) = window.local_storage() {
         let _ = storage.set_item(STORAGE_KEY, theme.as_attr());
     }
-}
-
-fn initial_theme() -> Theme {
-    stored_theme().unwrap_or_else(|| {
-        if prefers_dark() {
-            Theme::Dark
-        } else {
-            Theme::Light
-        }
-    })
-}
-
-fn stored_theme() -> Option<Theme> {
-    let raw = web_sys::window()?
-        .local_storage()
-        .ok()??
-        .get_item(STORAGE_KEY)
-        .ok()??;
-    Theme::from_attr(&raw)
-}
-
-fn prefers_dark() -> bool {
-    web_sys::window()
-        .and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten())
-        .is_some_and(|mql| mql.matches())
 }

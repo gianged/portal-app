@@ -33,25 +33,6 @@ use crate::{
     resolve, routes,
 };
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/projects", routing::post(create).get(list))
-        .route("/projects/{id}", routing::get(detail).patch(update))
-        .route("/projects/{id}/status", routing::post(change_status))
-        .route("/projects/{id}/progress", routing::post(set_progress))
-        .route("/projects/{id}/invites", routing::post(invite))
-        .route(
-            "/projects/{id}/collaborators/{group_id}",
-            routing::delete(remove_collaborator),
-        )
-        .route("/project-invites", routing::get(list_invites))
-        .route(
-            "/project-invites/{invite_id}/respond",
-            routing::post(respond),
-        )
-        .route("/project-invites/{invite_id}/revoke", routing::post(revoke))
-}
-
 #[derive(Deserialize)]
 struct ListQuery {
     owner_group: Option<Uuid>,
@@ -62,6 +43,87 @@ struct ListQuery {
 #[derive(Deserialize)]
 struct InviteQuery {
     group: Uuid,
+}
+
+/// Resolves one project's owner-group + creator summaries.
+async fn project_dto(state: &AppState, project: &Project) -> Result<ProjectDto, AppError> {
+    let owner = resolve::group_summary(&state.group, project.owner_group_id).await?;
+    let creator =
+        resolve::user_summary(&state.user, &state.group, project.created_by_user_id).await?;
+    Ok(dto::project_dto(project, owner, creator))
+}
+
+/// Resolves a batch of projects, deduplicating group + user lookups.
+async fn project_many(
+    state: &AppState,
+    projects: Vec<Project>,
+) -> Result<Vec<ProjectDto>, AppError> {
+    let mut gids: Vec<GroupId> = Vec::with_capacity(projects.len());
+    let mut uids: Vec<UserId> = Vec::with_capacity(projects.len());
+    for p in &projects {
+        gids.push(p.owner_group_id);
+        uids.push(p.created_by_user_id);
+    }
+    let groups = resolve::group_map(&state.group, gids).await?;
+    let users = resolve::user_map(&state.user, &state.group, uids).await?;
+    Ok(projects
+        .iter()
+        .map(|p| {
+            dto::project_dto(
+                p,
+                resolve::group_summary_from(&groups, p.owner_group_id),
+                resolve::summary_from(&users, p.created_by_user_id),
+            )
+        })
+        .collect())
+}
+
+/// Resolves a batch of invites, deduplicating group + user lookups.
+async fn invite_many(
+    state: &AppState,
+    invites: Vec<ProjectInvite>,
+) -> Result<Vec<ProjectInviteDto>, AppError> {
+    let mut gids: Vec<GroupId> = Vec::with_capacity(invites.len());
+    let mut uids: Vec<UserId> = Vec::with_capacity(invites.len() * 2);
+    for i in &invites {
+        gids.push(i.invited_group_id);
+        uids.push(i.invited_by_user_id);
+        if let Some(responder) = i.responded_by_user_id {
+            uids.push(responder);
+        }
+    }
+    let groups = resolve::group_map(&state.group, gids).await?;
+    let users = resolve::user_map(&state.user, &state.group, uids).await?;
+    Ok(invites
+        .iter()
+        .map(|i| {
+            dto::project_invite_dto(
+                i,
+                resolve::summary_from(&users, i.invited_by_user_id),
+                resolve::group_summary_from(&groups, i.invited_group_id),
+                i.responded_by_user_id
+                    .map(|r| resolve::summary_from(&users, r)),
+            )
+        })
+        .collect())
+}
+
+/// Resolves an invite's invited-by, invited-group, and responder summaries.
+async fn invite_dto(
+    state: &AppState,
+    invite: &ProjectInvite,
+) -> Result<ProjectInviteDto, AppError> {
+    let invited_by =
+        resolve::user_summary(&state.user, &state.group, invite.invited_by_user_id).await?;
+    let invited_group = resolve::group_summary(&state.group, invite.invited_group_id).await?;
+    let responded_by =
+        resolve::opt_user_summary(&state.user, &state.group, invite.responded_by_user_id).await?;
+    Ok(dto::project_invite_dto(
+        invite,
+        invited_by,
+        invited_group,
+        responded_by,
+    ))
 }
 
 async fn create(
@@ -256,83 +318,21 @@ async fn revoke(
     Ok(Json(invite_dto(&state, &invite).await?))
 }
 
-/// Resolves one project's owner-group + creator summaries.
-async fn project_dto(state: &AppState, project: &Project) -> Result<ProjectDto, AppError> {
-    let owner = resolve::group_summary(&state.group, project.owner_group_id).await?;
-    let creator =
-        resolve::user_summary(&state.user, &state.group, project.created_by_user_id).await?;
-    Ok(dto::project_dto(project, owner, creator))
-}
-
-/// Resolves a batch of projects, deduplicating group + user lookups.
-async fn project_many(
-    state: &AppState,
-    projects: Vec<Project>,
-) -> Result<Vec<ProjectDto>, AppError> {
-    let mut gids: Vec<GroupId> = Vec::with_capacity(projects.len());
-    let mut uids: Vec<UserId> = Vec::with_capacity(projects.len());
-    for p in &projects {
-        gids.push(p.owner_group_id);
-        uids.push(p.created_by_user_id);
-    }
-    let groups = resolve::group_map(&state.group, gids).await?;
-    let users = resolve::user_map(&state.user, &state.group, uids).await?;
-    Ok(projects
-        .iter()
-        .map(|p| {
-            dto::project_dto(
-                p,
-                resolve::group_summary_from(&groups, p.owner_group_id),
-                resolve::summary_from(&users, p.created_by_user_id),
-            )
-        })
-        .collect())
-}
-
-/// Resolves a batch of invites, deduplicating group + user lookups.
-async fn invite_many(
-    state: &AppState,
-    invites: Vec<ProjectInvite>,
-) -> Result<Vec<ProjectInviteDto>, AppError> {
-    let mut gids: Vec<GroupId> = Vec::with_capacity(invites.len());
-    let mut uids: Vec<UserId> = Vec::with_capacity(invites.len() * 2);
-    for i in &invites {
-        gids.push(i.invited_group_id);
-        uids.push(i.invited_by_user_id);
-        if let Some(responder) = i.responded_by_user_id {
-            uids.push(responder);
-        }
-    }
-    let groups = resolve::group_map(&state.group, gids).await?;
-    let users = resolve::user_map(&state.user, &state.group, uids).await?;
-    Ok(invites
-        .iter()
-        .map(|i| {
-            dto::project_invite_dto(
-                i,
-                resolve::summary_from(&users, i.invited_by_user_id),
-                resolve::group_summary_from(&groups, i.invited_group_id),
-                i.responded_by_user_id
-                    .map(|r| resolve::summary_from(&users, r)),
-            )
-        })
-        .collect())
-}
-
-/// Resolves an invite's invited-by, invited-group, and responder summaries.
-async fn invite_dto(
-    state: &AppState,
-    invite: &ProjectInvite,
-) -> Result<ProjectInviteDto, AppError> {
-    let invited_by =
-        resolve::user_summary(&state.user, &state.group, invite.invited_by_user_id).await?;
-    let invited_group = resolve::group_summary(&state.group, invite.invited_group_id).await?;
-    let responded_by =
-        resolve::opt_user_summary(&state.user, &state.group, invite.responded_by_user_id).await?;
-    Ok(dto::project_invite_dto(
-        invite,
-        invited_by,
-        invited_group,
-        responded_by,
-    ))
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/projects", routing::post(create).get(list))
+        .route("/projects/{id}", routing::get(detail).patch(update))
+        .route("/projects/{id}/status", routing::post(change_status))
+        .route("/projects/{id}/progress", routing::post(set_progress))
+        .route("/projects/{id}/invites", routing::post(invite))
+        .route(
+            "/projects/{id}/collaborators/{group_id}",
+            routing::delete(remove_collaborator),
+        )
+        .route("/project-invites", routing::get(list_invites))
+        .route(
+            "/project-invites/{invite_id}/respond",
+            routing::post(respond),
+        )
+        .route("/project-invites/{invite_id}/revoke", routing::post(revoke))
 }

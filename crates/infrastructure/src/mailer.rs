@@ -46,8 +46,7 @@ impl SmtpMailer {
                 builder = builder.credentials(Credentials::new(user.to_owned(), pass.to_owned()));
             }
             (None, None) => {}
-            // Half a credential pair is a config typo; failing here beats an
-            // opaque relay rejection later.
+            // half a credential pair: config typo; fail here, not as an opaque relay rejection
             _ => {
                 return Err(MailError::Invalid(
                     "SMTP username and password must be set together".into(),

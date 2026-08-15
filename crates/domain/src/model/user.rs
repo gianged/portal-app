@@ -24,6 +24,9 @@ pub struct User {
     pub updated_at: OffsetDateTime,
 }
 
+/// Lifecycle of an account. HR creates it `Pending`; first login activates it.
+/// `Deactivated` hides the user from active queries but keeps every historical
+/// reference, and is reversible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UserStatus {
@@ -50,6 +53,7 @@ impl UserStatus {
         }
     }
 
+    /// Legal from `Pending` only; use [`Self::try_reactivate`] afterwards.
     pub const fn try_activate(self) -> Result<Self, TransitionError> {
         match self {
             Self::Pending => Ok(Self::Active),
@@ -59,6 +63,7 @@ impl UserStatus {
         }
     }
 
+    /// Legal from `Active` only.
     pub const fn try_deactivate(self) -> Result<Self, TransitionError> {
         match self {
             Self::Active => Ok(Self::Deactivated),
@@ -68,6 +73,7 @@ impl UserStatus {
         }
     }
 
+    /// Legal from `Deactivated` only; a never-activated account stays `Pending`.
     pub const fn try_reactivate(self) -> Result<Self, TransitionError> {
         match self {
             Self::Deactivated => Ok(Self::Active),
@@ -90,6 +96,7 @@ impl User {
         Ok(())
     }
 
+    /// Stamps `deactivated_at`; historical references to the user stay intact.
     pub fn deactivate(&mut self, now: OffsetDateTime) -> Result<(), TransitionError> {
         self.status = self.status.try_deactivate()?;
         self.deactivated_at = Some(now);
@@ -97,6 +104,7 @@ impl User {
         Ok(())
     }
 
+    /// Clears `deactivated_at`; group memberships are restored by the caller.
     pub fn reactivate(&mut self, now: OffsetDateTime) -> Result<(), TransitionError> {
         self.status = self.status.try_reactivate()?;
         self.deactivated_at = None;

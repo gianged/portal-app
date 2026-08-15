@@ -3,34 +3,31 @@
 //! flexible hours" list (with cancel) and a leader approval queue. The server is
 //! the real authorization, shape, and cap gate.
 
-use leptos::{prelude::*, task};
-use uuid::Uuid;
+use leptos::prelude::*;
 use web_sys::js_sys::Date;
 
 use shared::dto::flex_hours::{
     DecideFlexRequest, FlexHoursDto, FlexMonthDeltaDto, FlexSegmentInput, FlexStatus,
     RequestFlexRequest,
 };
-use shared::dto::group::GroupDto;
-use shared::dto::ids::GroupId;
 use shared::dto::policy::PolicyDto;
 use shared::validation::flex_hours;
 use shared::validation::policy;
 
+use crate::api::error::FrontendError;
+use crate::features::approvals::{ApprovalQueues, LeaderQueue};
 use crate::features::flex_hours::api;
-use crate::features::groups::api as groups_api;
 use crate::features::policy::api as policy_api;
 use crate::features::ui;
 use crate::primitives::button::{Button, ButtonSize, ButtonVariant};
 use crate::primitives::card::Card;
 use crate::primitives::input::{FieldError, FieldLabel, Input};
-use crate::primitives::select::Select;
 use crate::primitives::stack::{Gap, Stack};
-use crate::state::auth::AuthState;
 use crate::state::toast::ToastState;
 use crate::theme::{self, space};
 use crate::util::date;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::{Invalidate, mutate, mutate_reporting};
 
 // --- date + time helpers ---
 
@@ -61,6 +58,16 @@ fn segs_summary(f: &FlexHoursDto) -> String {
         .join(", ")
 }
 
+/// Work date, daily total and blocks, the half both row lines share.
+fn day_line(f: &FlexHoursDto) -> String {
+    format!(
+        "{} · {:.2}h · {}",
+        date::to_iso(f.work_date),
+        f.daily_hours,
+        segs_summary(f)
+    )
+}
+
 /// One editable work block; signals are stable so editing keeps input focus.
 #[derive(Clone, Copy)]
 struct SegRow {
@@ -79,6 +86,79 @@ fn make_row(key: usize, start: &str, end: &str) -> SegRow {
 
 // --- request + my list ---
 
+/// Whether the editor's blocks continuously cover the policy core window.
+fn covers_core(rows: &[SegRow], policy: &PolicyDto) -> bool {
+    let (Some(core_start), Some(core_end)) = (
+        hhmm_min(&policy.flex_core_start),
+        hhmm_min(&policy.flex_core_end),
+    ) else {
+        return false;
+    };
+    let mut blocks: Vec<(u16, u16)> = rows
+        .iter()
+        .filter_map(|r| {
+            let s = hhmm_min(&r.start.get())?;
+            let e = hhmm_min(&r.end.get())?;
+            (e > s).then_some((s, e))
+        })
+        .collect();
+    blocks.sort_by_key(|(s, _)| *s);
+    let mut covered = core_start;
+    for (s, e) in &blocks {
+        if *s <= covered {
+            if *e > covered {
+                covered = *e;
+            }
+        } else {
+            break;
+        }
+        if covered >= core_end {
+            break;
+        }
+    }
+    covered >= core_end
+}
+
+#[component]
+fn MyRow(flex: FlexHoursDto, on_changed: Callback<()>) -> impl IntoView {
+    let toast = use_context::<ToastState>().expect("ToastState context");
+    let busy = RwSignal::new(false);
+    let id = flex.id;
+    let cancellable = matches!(flex.status, FlexStatus::Pending);
+
+    let cancel = move |_| {
+        mutate(busy, toast, api::cancel(id), move |_| {
+            toast.success("Cancelled");
+            on_changed.run(());
+        });
+    };
+
+    let row = theme::class(format!(
+        "display: flex; align-items: center; justify-content: space-between; gap: {g};",
+        g = space::D3,
+    ));
+    let muted = ui::muted_class();
+    let strong = ui::strong_class();
+    let line = day_line(&flex);
+
+    view! {
+        <Card>
+            <div class=row>
+                <div>
+                    <span class=strong>{line}</span>
+                    <span class=muted>{format!("  ·  {}", flex.status.label())}</span>
+                </div>
+                {cancellable.then(|| view! {
+                    <Button variant=ButtonVariant::Ghost size=ButtonSize::Sm
+                        on_click=Callback::new(cancel) disabled=busy>
+                        "Cancel"
+                    </Button>
+                })}
+            </div>
+        </Card>
+    }
+}
+
 #[component]
 pub fn FlexHours() -> impl IntoView {
     let toast = use_context::<ToastState>().expect("ToastState context");
@@ -90,7 +170,7 @@ pub fn FlexHours() -> impl IntoView {
     let saving = RwSignal::new(false);
 
     let mine: Loadable<Vec<FlexHoursDto>> = Loadable::new();
-    let tick = RwSignal::new(0u32);
+    let tick = Invalidate::new();
     Effect::new(move |_| {
         let _ = tick.get();
         let (from, to) = date::attendance_window();
@@ -124,10 +204,6 @@ pub fn FlexHours() -> impl IntoView {
     };
 
     let submit = Callback::new(move |_| {
-        if saving.get_untracked() {
-            return;
-        }
-        err.set(None);
         let segments: Vec<FlexSegmentInput> = rows
             .get_untracked()
             .iter()
@@ -151,23 +227,19 @@ pub fn FlexHours() -> impl IntoView {
             err.set(Some(e.to_string()));
             return;
         }
-        saving.set(true);
-        task::spawn_local(async move {
-            match api::create(&req).await {
-                Ok(_) => {
-                    toast.success("Flex hours requested");
-                    tick.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    toast.error_from(&e);
-                    err.set(Some(e.to_string()));
-                }
-            }
-            saving.set(false);
-        });
+        mutate_reporting(
+            saving,
+            toast,
+            err,
+            async move { api::create(&req).await },
+            move |_| {
+                toast.success("Flex hours requested");
+                tick.bump();
+            },
+        );
     });
 
-    let on_changed = Callback::new(move |()| tick.update(|n| *n += 1));
+    let on_changed = Callback::new(move |()| tick.bump());
 
     // Live daily total in minutes, summing valid blocks.
     let daily_min = move || -> u16 {
@@ -323,225 +395,43 @@ pub fn FlexHours() -> impl IntoView {
     }
 }
 
-/// Whether the editor's blocks continuously cover the policy core window.
-fn covers_core(rows: &[SegRow], policy: &PolicyDto) -> bool {
-    let (Some(core_start), Some(core_end)) = (
-        hhmm_min(&policy.flex_core_start),
-        hhmm_min(&policy.flex_core_end),
-    ) else {
-        return false;
-    };
-    let mut blocks: Vec<(u16, u16)> = rows
-        .iter()
-        .filter_map(|r| {
-            let s = hhmm_min(&r.start.get())?;
-            let e = hhmm_min(&r.end.get())?;
-            (e > s).then_some((s, e))
-        })
-        .collect();
-    blocks.sort_by_key(|(s, _)| *s);
-    let mut covered = core_start;
-    for (s, e) in &blocks {
-        if *s <= covered {
-            if *e > covered {
-                covered = *e;
-            }
-        } else {
-            break;
-        }
-        if covered >= core_end {
-            break;
-        }
-    }
-    covered >= core_end
+// --- approval queue (leader only, no HR stage) ---
+
+async fn leader_decide(
+    flex: FlexHoursDto,
+    approve: bool,
+    note: String,
+) -> Result<FlexHoursDto, FrontendError> {
+    api::decision(flex.id, &DecideFlexRequest { approve, note }).await
 }
 
-#[component]
-fn MyRow(flex: FlexHoursDto, on_changed: Callback<()>) -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let busy = RwSignal::new(false);
-    let id = flex.id;
-    let cancellable = matches!(flex.status, FlexStatus::Pending);
-
-    let cancel = move |_| {
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        task::spawn_local(async move {
-            match api::cancel(id).await {
-                Ok(_) => {
-                    toast.success("Cancelled");
-                    on_changed.run(());
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            busy.set(false);
-        });
-    };
-
-    let row = theme::class(format!(
-        "display: flex; align-items: center; justify-content: space-between; gap: {g};",
-        g = space::D3,
-    ));
+/// Owner, work date, daily total and blocks, the line a queue row is judged on.
+fn decide_summary(flex: FlexHoursDto) -> AnyView {
     let muted = ui::muted_class();
     let strong = ui::strong_class();
-    let line = format!(
-        "{} · {:.2}h · {}",
-        date::to_iso(flex.work_date),
-        flex.daily_hours,
-        segs_summary(&flex)
-    );
 
     view! {
-        <Card>
-            <div class=row>
-                <div>
-                    <span class=strong>{line}</span>
-                    <span class=muted>{format!("  ·  {}", flex.status.label())}</span>
-                </div>
-                {cancellable.then(|| view! {
-                    <Button variant=ButtonVariant::Ghost size=ButtonSize::Sm
-                        on_click=Callback::new(cancel) disabled=busy>
-                        "Cancel"
-                    </Button>
-                })}
-            </div>
-        </Card>
+        <div>
+            <span class=strong>{flex.user.full_name.clone()}</span>
+            <span class=muted>{format!("  ·  {}", day_line(&flex))}</span>
+        </div>
     }
+    .into_any()
 }
-
-// --- approval queue (leader only) ---
 
 #[component]
 pub fn Approvals() -> impl IntoView {
-    let auth = use_context::<AuthState>().expect("AuthState context");
-    // Leader queue is per-group membership on the server; the flattened role stays display-only.
-    let show_leader = auth.leads_any_group();
-
     view! {
-        <Stack gap=Gap::Lg>
-            {show_leader.then(|| view! { <LeaderQueue /> })}
-            {(!show_leader).then(|| load::note("You have no approval queues."))}
-        </Stack>
-    }
-}
-
-#[component]
-fn LeaderQueue() -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let groups: RwSignal<Vec<GroupDto>> = RwSignal::new(Vec::new());
-    Effect::new(move |_| {
-        task::spawn_local(async move {
-            match groups_api::list().await {
-                Ok(list) => groups.set(list),
-                Err(e) => toast.error_from(&e),
+        <ApprovalQueues
+            leader=|| view! {
+                <LeaderQueue
+                    field_id="flex-grp"
+                    prompt="Pick a group to review its pending flex requests."
+                    fetch=api::leader_queue
+                    summary=decide_summary
+                    decide=leader_decide
+                />
             }
-        });
-    });
-
-    let group = RwSignal::new(String::new());
-    let queue: Loadable<Vec<FlexHoursDto>> = Loadable::new();
-    let tick = RwSignal::new(0u32);
-    Effect::new(move |_| {
-        let _ = tick.get();
-        let Ok(gid) = Uuid::parse_str(&group.get()) else {
-            queue.set(None);
-            return;
-        };
-        load::load(queue, async move { api::leader_queue(GroupId(gid)).await });
-    });
-    let on_done = Callback::new(move |()| tick.update(|n| *n += 1));
-
-    view! {
-        <Stack gap=Gap::Sm>
-            {ui::eyebrow_title("Leader queue")}
-            <div class=theme::class("min-width: 220px; max-width: 320px;")>
-                <FieldLabel for_id="flex-grp">"Group"</FieldLabel>
-                <Select value=group on_change=Callback::new(move |v| group.set(v))>
-                    <option value="">"- select group -"</option>
-                    {move || groups.get().into_iter().map(|g| {
-                        view! { <option value=g.id.0.to_string()>{g.name}</option> }
-                    }).collect_view()}
-                </Select>
-            </div>
-            {move || {
-                if group.get().is_empty() {
-                    return load::note("Pick a group to review its pending flex requests.");
-                }
-                match queue.get() {
-                    None => load::note("Loading..."),
-                    Some(Err(e)) => load::load_error(&e),
-                    Some(Ok(list)) if list.is_empty() => load::note("No pending requests."),
-                    Some(Ok(list)) => view! {
-                        <Stack gap=Gap::Sm>
-                            {list.into_iter().map(|f| view! {
-                                <DecideCard flex=f on_done=on_done />
-                            }).collect_view()}
-                        </Stack>
-                    }.into_any(),
-                }
-            }}
-        </Stack>
-    }
-}
-
-#[component]
-fn DecideCard(flex: FlexHoursDto, on_done: Callback<()>) -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let note = RwSignal::new(String::new());
-    let busy = RwSignal::new(false);
-    let id = flex.id;
-
-    let decide = move |approve: bool| {
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        let req = DecideFlexRequest {
-            approve,
-            note: note.get_untracked(),
-        };
-        task::spawn_local(async move {
-            match api::decision(id, &req).await {
-                Ok(_) => {
-                    toast.success(if approve { "Approved" } else { "Rejected" });
-                    on_done.run(());
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            busy.set(false);
-        });
-    };
-
-    let muted = ui::muted_class();
-    let strong = ui::strong_class();
-    let line = format!(
-        "{} · {:.2}h · {}",
-        date::to_iso(flex.work_date),
-        flex.daily_hours,
-        segs_summary(&flex)
-    );
-
-    view! {
-        <Card>
-            <Stack gap=Gap::Sm>
-                <div>
-                    <span class=strong>{flex.user.full_name.clone()}</span>
-                    <span class=muted.clone()>{format!("  ·  {line}")}</span>
-                </div>
-                <Input value=note on_input=Callback::new(move |v| note.set(v)) placeholder="Decision note (optional)" />
-                <div class=theme::class(format!("display: flex; gap: {g};", g = space::D2))>
-                    <Button variant=ButtonVariant::Primary size=ButtonSize::Sm
-                        on_click=Callback::new(move |_| decide(true)) disabled=busy>
-                        "Approve"
-                    </Button>
-                    <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm
-                        on_click=Callback::new(move |_| decide(false)) disabled=busy>
-                        "Reject"
-                    </Button>
-                </div>
-            </Stack>
-        </Card>
+        />
     }
 }

@@ -14,10 +14,7 @@ pub struct Period {
     pub end: OffsetDateTime,
 }
 
-// -----------------------------------------------------------------------------
-// Granular read-models: one query each from the aggregation repository. The
-// application service joins these by group into the renderer-facing structs below.
-// -----------------------------------------------------------------------------
+// granular read-models: one repository query each; joined by group into the structs below
 
 /// Per-group project counts (one row per group, zero-filled for empty groups).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,10 +83,7 @@ pub struct MonthlyBucket {
     pub requests_completed: u32,
 }
 
-// -----------------------------------------------------------------------------
-// Renderer-facing structs: assembled by the application service, consumed by the
-// PDF renderer and mapped to DTOs by the server.
-// -----------------------------------------------------------------------------
+// renderer-facing: assembled in application service, consumed by PDF renderer and server DTOs
 
 /// One group's line in the monthly report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,7 +91,6 @@ pub struct GroupReportRow {
     pub group_id: GroupId,
     pub group_name: String,
     pub group_kind: GroupKind,
-    // projects
     pub projects_total: u32,
     pub projects_completed: u32,
     pub projects_active: u32,
@@ -106,12 +99,10 @@ pub struct GroupReportRow {
     pub projects_cancelled: u32,
     pub projects_stuck: u32,
     pub avg_project_progress: u8,
-    // requests
     pub requests_total: u32,
     pub requests_completed: u32,
     pub requests_open: u32,
     pub request_completion_pct: u8,
-    // staff
     pub headcount: u32,
 }
 
@@ -172,11 +163,7 @@ pub struct YearlyReportData {
     pub totals: YearlyTotals,
 }
 
-// -----------------------------------------------------------------------------
-// Per-staff monthly report: aggregates one user's attendance + workload. The SQL
-// stats carry the query-derived parts; the application service fills the rest from
-// the leave/flex services.
-// -----------------------------------------------------------------------------
+// per-staff monthly report: SQL stats query-derived, rest filled from leave/flex services
 
 /// SQL-derived parts of a staff member's monthly report. `work_percentage` and
 /// `flex_month_delta` are computed by the application service, not here.
@@ -212,10 +199,9 @@ pub struct StaffMonthlyReport {
     pub balance_remaining: f64,
 }
 
-// -----------------------------------------------------------------------------
-// Archive entity: metadata for a stored, generated report artifact.
-// -----------------------------------------------------------------------------
+// archive entity: metadata for stored, generated report artifact
 
+/// Which report an archived PDF holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportKind {
@@ -223,6 +209,7 @@ pub enum ReportKind {
     Yearly,
 }
 
+/// Whether an archived report covers the company or one group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportScope {

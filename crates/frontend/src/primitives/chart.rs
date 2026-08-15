@@ -35,6 +35,10 @@ fn fmt_coord(v: f64) -> String {
     format!("{v:.1}")
 }
 
+/// Multi-series line chart. Every other `x_labels` entry is dropped when the
+/// series is long, so labels never collide; pass `series[i].color` from
+/// [`series_color`] to stay on the theme palette. Rendered once from the values
+/// given, not reactively.
 #[allow(clippy::needless_pass_by_value)]
 #[allow(clippy::cast_precision_loss)]
 #[component]
@@ -127,6 +131,24 @@ pub fn LineChart(
     }
 }
 
+#[allow(clippy::cast_possible_truncation)]
+fn fmt_int(v: f64) -> String {
+    format!("{}", v.round() as i64)
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Vertical bars from `(label, value)` pairs. Labels are truncated to 10
+/// characters with an ellipsis, so pass something short enough to stay legible.
+/// Rendered once from the values given, not reactively.
 #[allow(clippy::needless_pass_by_value)]
 #[allow(clippy::cast_precision_loss)]
 #[component]
@@ -182,20 +204,5 @@ pub fn ProgressBar(#[prop(into)] value: Signal<u8>) -> impl IntoView {
             <rect x="0" y="0" width="100" height="8" rx="4" fill=color::BG_SUNKEN />
             <rect x="0" y="0" width=width height="8" rx="4" fill=color::ACCENT />
         </svg>
-    }
-}
-
-#[allow(clippy::cast_possible_truncation)]
-fn fmt_int(v: f64) -> String {
-    format!("{}", v.round() as i64)
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
     }
 }

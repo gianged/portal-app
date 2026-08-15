@@ -36,6 +36,11 @@ fn initials(name: &str) -> String {
         .to_uppercase()
 }
 
+/// Circular initials avatar. `name` supplies both the initials (first letter of
+/// the first two words) and the hover title. `tone` indexes
+/// [`color::AVATAR_TONES`] and wraps, so derive it from a stable per-user value
+/// (see [`crate::util::format::tone_for`]) or the same person changes colour
+/// between screens.
 #[component]
 pub fn Avatar(
     #[prop(into)] name: String,

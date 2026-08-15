@@ -7,6 +7,8 @@ use crate::{
     model::{Notification, NotificationPayload},
 };
 
+/// In-app notification rows. Broadcast writes are batched so a company-wide
+/// fan-out costs a handful of round trips.
 #[async_trait]
 pub trait NotificationRepository: Send + Sync {
     async fn list_for_user(

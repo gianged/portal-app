@@ -71,13 +71,6 @@ impl TokenService {
         }
     }
 
-    /// Mints a signed token for `user_id` at token-version `ver`, valid for
-    /// the configured TTL.
-    #[must_use]
-    pub fn issue(&self, user_id: UserId, ver: u64) -> String {
-        self.issue_at(user_id, ver, OffsetDateTime::now_utc())
-    }
-
     /// [`issue`](Self::issue) with the clock injected, so token expiry is
     /// exercisable in tests.
     fn issue_at(&self, user_id: UserId, ver: u64, now: OffsetDateTime) -> String {
@@ -93,6 +86,13 @@ impl TokenService {
             .expect("HS256 encoding of session claims is infallible")
     }
 
+    /// Mints a signed token for `user_id` at token-version `ver`, valid for
+    /// the configured TTL.
+    #[must_use]
+    pub fn issue(&self, user_id: UserId, ver: u64) -> String {
+        self.issue_at(user_id, ver, OffsetDateTime::now_utc())
+    }
+
     /// Verifies signature + expiry and returns the decoded contents. Tokens
     /// minted before the jti/ver claims existed fail decode and read as invalid.
     pub fn verify(&self, token: &str) -> Result<VerifiedToken, AuthError> {
@@ -106,6 +106,16 @@ impl TokenService {
         })
     }
 
+    fn cookie(&self, value: String, max_age: Duration) -> Cookie<'static> {
+        Cookie::build((SESSION_COOKIE, value))
+            .http_only(true)
+            .secure(self.secure)
+            .same_site(SameSite::Lax)
+            .path("/")
+            .max_age(max_age)
+            .build()
+    }
+
     /// `Set-Cookie` for a fresh session.
     #[must_use]
     pub fn session_cookie(&self, token: String) -> Cookie<'static> {
@@ -116,16 +126,6 @@ impl TokenService {
     #[must_use]
     pub fn clear_cookie(&self) -> Cookie<'static> {
         self.cookie(String::new(), Duration::ZERO)
-    }
-
-    fn cookie(&self, value: String, max_age: Duration) -> Cookie<'static> {
-        Cookie::build((SESSION_COOKIE, value))
-            .http_only(true)
-            .secure(self.secure)
-            .same_site(SameSite::Lax)
-            .path("/")
-            .max_age(max_age)
-            .build()
     }
 }
 

@@ -20,6 +20,7 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, space};
 use crate::util::date;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::{Invalidate, mutate_reporting};
 
 fn current_year() -> i32 {
     Date::new_0().get_full_year().cast_signed()
@@ -35,7 +36,7 @@ pub fn HolidayCalendar() -> impl IntoView {
 
     let year = RwSignal::new(current_year());
     let holidays: Loadable<Vec<HolidayDto>> = Loadable::new();
-    let tick = RwSignal::new(0u32);
+    let tick = Invalidate::new();
 
     Effect::new(move |_| {
         let _ = tick.get();
@@ -49,10 +50,6 @@ pub fn HolidayCalendar() -> impl IntoView {
     let saving = RwSignal::new(false);
 
     let add = Callback::new(move |_| {
-        if saving.get_untracked() {
-            return;
-        }
-        err.set(None);
         let date = new_date.get_untracked();
         if date.trim().is_empty() {
             err.set(Some("Pick a date".into()));
@@ -65,22 +62,18 @@ pub fn HolidayCalendar() -> impl IntoView {
             err.set(Some(e.to_string()));
             return;
         }
-        saving.set(true);
-        task::spawn_local(async move {
-            match api::set(&date, &req).await {
-                Ok(_) => {
-                    toast.success("Holiday saved");
-                    new_date.set(String::new());
-                    new_name.set(String::new());
-                    tick.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    toast.error_from(&e);
-                    err.set(Some(e.to_string()));
-                }
-            }
-            saving.set(false);
-        });
+        mutate_reporting(
+            saving,
+            toast,
+            err,
+            async move { api::set(&date, &req).await },
+            move |_| {
+                toast.success("Holiday saved");
+                new_date.set(String::new());
+                new_name.set(String::new());
+                tick.bump();
+            },
+        );
     });
 
     let remove = move |date: String| {
@@ -88,7 +81,7 @@ pub fn HolidayCalendar() -> impl IntoView {
             match api::remove(&date).await {
                 Ok(()) => {
                     toast.success("Holiday removed");
-                    tick.update(|n| *n += 1);
+                    tick.bump();
                 }
                 Err(e) => toast.error_from(&e),
             }

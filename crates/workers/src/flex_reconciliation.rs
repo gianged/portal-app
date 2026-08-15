@@ -7,6 +7,13 @@ use time::{Date, OffsetDateTime};
 
 use application::FlexHoursService;
 
+/// True within the last three days of the month, so the sweep fires regardless of
+/// the exact daily tick alignment.
+fn near_month_end(today: Date) -> bool {
+    let last = today.month().length(today.year());
+    u16::from(today.day()) + 2 >= u16::from(last)
+}
+
 /// Ticks on `interval`; near month-end, emits unreconciled flex warnings.
 pub async fn run(flex: Arc<FlexHoursService>, interval: std::time::Duration) {
     let mut ticker = tokio::time::interval(interval);
@@ -23,11 +30,4 @@ pub async fn run(flex: Arc<FlexHoursService>, interval: std::time::Duration) {
             Err(e) => tracing::error!(error = %e, "flex reconciliation sweep failed"),
         }
     }
-}
-
-/// True within the last three days of the month, so the sweep fires regardless of
-/// the exact daily tick alignment.
-fn near_month_end(today: Date) -> bool {
-    let last = today.month().length(today.year());
-    u16::from(today.day()) + 2 >= u16::from(last)
 }

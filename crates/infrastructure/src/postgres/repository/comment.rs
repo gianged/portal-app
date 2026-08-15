@@ -46,6 +46,58 @@ impl CommentRow {
     }
 }
 
+impl PgCommentRepo {
+    async fn save_request_comment(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        comment: &Comment,
+        request_id: RequestId,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query!(
+            r#"INSERT INTO project.request_comments
+                 (id, request_id, author_user_id, body, edited_at, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6)
+               ON CONFLICT (id) DO UPDATE SET
+                 body      = EXCLUDED.body,
+                 edited_at = EXCLUDED.edited_at"#,
+            comment.id.0,
+            request_id.0,
+            comment.author_user_id.0,
+            comment.body,
+            comment.edited_at,
+            comment.created_at,
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn save_ticket_comment(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        comment: &Comment,
+        ticket_id: TicketId,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query!(
+            r#"INSERT INTO ticket.ticket_comments
+                 (id, ticket_id, author_user_id, body, edited_at, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6)
+               ON CONFLICT (id) DO UPDATE SET
+                 body      = EXCLUDED.body,
+                 edited_at = EXCLUDED.edited_at"#,
+            comment.id.0,
+            ticket_id.0,
+            comment.author_user_id.0,
+            comment.body,
+            comment.edited_at,
+            comment.created_at,
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl CommentRepository for PgCommentRepo {
     #[tracing::instrument(skip_all, fields(id = ?id))]
@@ -183,58 +235,6 @@ impl CommentRepository for PgCommentRepo {
         .map_err(mappers::map_pg_error)?;
         outbox::write(&mut tx, outbox_records).await?;
         tx.commit().await.map_err(mappers::map_pg_error)?;
-        Ok(())
-    }
-}
-
-impl PgCommentRepo {
-    async fn save_request_comment(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        comment: &Comment,
-        request_id: RequestId,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query!(
-            r#"INSERT INTO project.request_comments
-                 (id, request_id, author_user_id, body, edited_at, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6)
-               ON CONFLICT (id) DO UPDATE SET
-                 body      = EXCLUDED.body,
-                 edited_at = EXCLUDED.edited_at"#,
-            comment.id.0,
-            request_id.0,
-            comment.author_user_id.0,
-            comment.body,
-            comment.edited_at,
-            comment.created_at,
-        )
-        .execute(&mut **tx)
-        .await?;
-        Ok(())
-    }
-
-    async fn save_ticket_comment(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        comment: &Comment,
-        ticket_id: TicketId,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query!(
-            r#"INSERT INTO ticket.ticket_comments
-                 (id, ticket_id, author_user_id, body, edited_at, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6)
-               ON CONFLICT (id) DO UPDATE SET
-                 body      = EXCLUDED.body,
-                 edited_at = EXCLUDED.edited_at"#,
-            comment.id.0,
-            ticket_id.0,
-            comment.author_user_id.0,
-            comment.body,
-            comment.edited_at,
-            comment.created_at,
-        )
-        .execute(&mut **tx)
-        .await?;
         Ok(())
     }
 }

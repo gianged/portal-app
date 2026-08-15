@@ -68,6 +68,10 @@ pub fn InputGroup(
     }
 }
 
+/// Single-line text field. Controlled: `value` is read reactively and
+/// `on_input` must write it back, or typing does nothing. `type_` defaults to
+/// `"text"` and `autocomplete` to `"off"`; set the latter on login fields so the
+/// browser offers to fill them.
 #[component]
 pub fn Input(
     #[prop(into)] value: Signal<String>,

@@ -8,7 +8,7 @@ use domain::{
         Channel, ChannelKind, ChannelMembership, ChatAttachment, DirectChannel, Message, UserStatus,
     },
     ports::file_storage::FileStorage,
-    repository::{ChatAttachmentRepository, ChatRepository, UserRepository},
+    repository::{ChannelRepository, ChatAttachmentRepository, MessageRepository, UserRepository},
 };
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -26,7 +26,8 @@ pub use ingest::{ChatIngest, ChatIngestConfig};
 /// posting. Channel moderators bypass it for deletion, never for edits.
 const SENDER_GRACE_WINDOW: Duration = Duration::minutes(15);
 
-/// Max attachments per message; mirrors `shared::validation::common::ATTACHMENT_KEYS_MAX` (cannot import it).
+/// Max attachments per message; mirrors
+/// `shared::validation::common::ATTACHMENT_KEYS_MAX` (cannot import it).
 const MAX_MESSAGE_ATTACHMENTS: usize = 10;
 
 /// A channel-list row enriched with its latest-activity timestamp and an unread
@@ -38,8 +39,27 @@ pub struct ChannelOverview {
     pub unread: bool,
 }
 
+/// Recover the creation timestamp embedded in a `UUIDv7` ID. Used for the
+/// sender grace window since `Message` doesn't store `created_at`; the time is
+/// implicit in the id. Ids are store-sourced, so a non-v7 row falls back to
+/// the epoch (grace window treated as long expired) instead of panicking.
+fn uuid_v7_created_at(id: Uuid) -> OffsetDateTime {
+    id.get_timestamp()
+        .and_then(|ts| {
+            let (secs, nanos) = ts.to_unix();
+            let total_nanos = i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+            OffsetDateTime::from_unix_timestamp_nanos(total_nanos).ok()
+        })
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+/// Chat reads and the non-buffered writes: channel listing, history paging,
+/// message edit/delete, and attachment presigning. The hot send path does not
+/// live here - the WebSocket enqueues into `ChatIngest`, which batches into
+/// Scylla. Direct channels are participant-only, with no Director branch.
 pub struct ChatService {
-    chats: Arc<dyn ChatRepository>,
+    channels: Arc<dyn ChannelRepository>,
+    messages: Arc<dyn MessageRepository>,
     users: Arc<dyn UserRepository>,
     attachments: Arc<dyn ChatAttachmentRepository>,
     storage: Arc<dyn FileStorage>,
@@ -50,7 +70,8 @@ pub struct ChatService {
 impl ChatService {
     #[must_use]
     pub fn new(
-        chats: Arc<dyn ChatRepository>,
+        channels: Arc<dyn ChannelRepository>,
+        messages: Arc<dyn MessageRepository>,
         users: Arc<dyn UserRepository>,
         attachments: Arc<dyn ChatAttachmentRepository>,
         storage: Arc<dyn FileStorage>,
@@ -58,7 +79,8 @@ impl ChatService {
         events: Arc<EventBus>,
     ) -> Self {
         Self {
-            chats,
+            channels,
+            messages,
             users,
             attachments,
             storage,
@@ -70,10 +92,10 @@ impl ChatService {
     /// Looks up a channel by id, returning `None` if it does not exist.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all, fields(id = ?id))]
     pub async fn find_channel(&self, id: ChannelId) -> Result<Option<Channel>> {
-        Ok(self.chats.find_channel(id).await?)
+        Ok(self.channels.find_channel(id).await?)
     }
 
     /// Idempotent: returns an existing direct channel between the two users if
@@ -83,8 +105,7 @@ impl ChatService {
     /// # Errors
     /// Returns `Forbidden` if the actor is not active, `Validation` if the actor
     /// targets themselves, `NotFound` if the other user does not exist, `Conflict`
-    /// if the recipient is not active, or a repository error if the datastore is
-    /// unavailable.
+    /// if the recipient is not active, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, other_user = ?other_user))]
     pub async fn open_direct_channel(&self, actor: UserId, other_user: UserId) -> Result<Channel> {
         self.perms.require_active(actor).await?;
@@ -100,12 +121,12 @@ impl ChatService {
             return Err(Error::Conflict(ConflictCode::RecipientNotActive));
         }
 
-        if let Some(existing) = self.chats.find_direct_channel(actor, other_user).await? {
+        if let Some(existing) = self.channels.find_direct_channel(actor, other_user).await? {
             // Heal a half-built channel: subscribe is an idempotent upsert.
-            self.chats
+            self.channels
                 .subscribe_member(actor, existing.id(), ChannelKind::Direct)
                 .await?;
-            self.chats
+            self.channels
                 .subscribe_member(other_user, existing.id(), ChannelKind::Direct)
                 .await?;
             return Ok(existing);
@@ -115,12 +136,12 @@ impl ChatService {
         let id = ChannelId(Uuid::now_v7());
         let direct = DirectChannel::new(id, actor, other_user, now);
         let channel = Channel::Direct(direct);
-        self.chats.save_channel(&channel).await?;
-        // Read access is by identity, not OpenFGA, so no participant tuple and no Director backdoor.
-        self.chats
+        self.channels.save_channel(&channel).await?;
+        // read access by identity, not OpenFGA; no participant tuple, no Director backdoor
+        self.channels
             .subscribe_member(actor, id, ChannelKind::Direct)
             .await?;
-        self.chats
+        self.channels
             .subscribe_member(other_user, id, ChannelKind::Direct)
             .await?;
         Ok(channel)
@@ -129,12 +150,11 @@ impl ChatService {
     /// Lists the channels the actor is subscribed to.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not active, or a repository error if
-    /// the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not active, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn list_channels(&self, actor: UserId) -> Result<Vec<ChannelMembership>> {
         self.perms.require_active(actor).await?;
-        Ok(self.chats.list_channels_for_user(actor).await?)
+        Ok(self.channels.list_channels_for_user(actor).await?)
     }
 
     /// Channel list with per-channel unread state and last-activity time. Reads
@@ -142,15 +162,14 @@ impl ChatService {
     /// N-read pass that is acceptable at this scale.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not active, or a repository error if
-    /// the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not active, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn channel_overviews(&self, actor: UserId) -> Result<Vec<ChannelOverview>> {
         let memberships = self.list_channels(actor).await?;
         let mut out = Vec::with_capacity(memberships.len());
         for membership in memberships {
             let latest = self
-                .chats
+                .messages
                 .list_messages(membership.channel_id, None, 1)
                 .await?
                 .into_iter()
@@ -174,8 +193,7 @@ impl ChatService {
     ///
     /// # Errors
     /// Returns `Forbidden` if the actor is not active or cannot view the channel,
-    /// `NotFound` if the channel does not exist, or a repository error if the
-    /// datastore is unavailable.
+    /// `NotFound` if the channel does not exist, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, channel_id = ?channel_id, limit = ?limit))]
     pub async fn list_messages(
         &self,
@@ -186,12 +204,15 @@ impl ChatService {
     ) -> Result<Vec<Message>> {
         self.perms.require_active(actor).await?;
         let channel = self
-            .chats
+            .channels
             .find_channel(channel_id)
             .await?
             .ok_or(Error::NotFound("channel"))?;
         self.perms.require_can_view_channel(actor, &channel).await?;
-        Ok(self.chats.list_messages(channel_id, before, limit).await?)
+        Ok(self
+            .messages
+            .list_messages(channel_id, before, limit)
+            .await?)
     }
 
     /// Validates a post and builds the `Message`, without persisting or emitting.
@@ -202,11 +223,11 @@ impl ChatService {
     /// Returns `Forbidden` if the actor is not active or cannot post in the
     /// channel, `NotFound` if the channel does not exist, `Validation` if the
     /// attachments exceed the cap or are not owned by the actor in this channel,
-    /// or a repository error if the datastore is unavailable.
+    /// or a repository error.
     async fn prepare_message(&self, actor: UserId, cmd: PostMessageCommand) -> Result<Message> {
         self.perms.require_active(actor).await?;
         let channel = self
-            .chats
+            .channels
             .find_channel(cmd.channel_id)
             .await?
             .ok_or(Error::NotFound("channel"))?;
@@ -250,11 +271,11 @@ impl ChatService {
     /// Returns `Forbidden` if the actor is not active or cannot post in the
     /// channel, `NotFound` if the channel does not exist, `Validation` if the
     /// attachments exceed the cap or are not owned by the actor in this channel,
-    /// a repository error if the datastore is unavailable.
+    /// a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn post_message(&self, actor: UserId, cmd: PostMessageCommand) -> Result<Message> {
         let message = self.prepare_message(actor, cmd).await?;
-        self.chats.save_message(&message).await?;
+        self.messages.save_message(&message).await?;
         self.events
             .emit(DomainEvent::MessagePosted {
                 message_id: message.id,
@@ -285,7 +306,7 @@ impl ChatService {
     ) -> Result<ChatAttachment> {
         self.perms.require_active(actor).await?;
         let channel = self
-            .chats
+            .channels
             .find_channel(channel_id)
             .await?
             .ok_or(Error::NotFound("channel"))?;
@@ -330,7 +351,7 @@ impl ChatService {
     /// messages carrying these keys.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all)]
     pub async fn attachments_by_keys(&self, keys: &[String]) -> Result<Vec<ChatAttachment>> {
         Ok(self.attachments.find_by_keys(keys).await?)
@@ -342,8 +363,7 @@ impl ChatService {
     /// # Errors
     /// Returns `Forbidden` if the actor is not active or is neither the sender
     /// within the grace window nor a channel moderator, `NotFound` if the channel
-    /// or message does not exist, or a repository error if the datastore is
-    /// unavailable.
+    /// or message does not exist, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, channel_id = ?channel_id, message_id = ?message_id))]
     pub async fn delete_message(
         &self,
@@ -353,13 +373,13 @@ impl ChatService {
     ) -> Result<()> {
         self.perms.require_active(actor).await?;
         let channel = self
-            .chats
+            .channels
             .find_channel(channel_id)
             .await?
             .ok_or(Error::NotFound("channel"))?;
 
         let mut message = self
-            .chats
+            .messages
             .find_message(channel_id, message_id)
             .await?
             .ok_or(Error::NotFound("message"))?;
@@ -377,7 +397,7 @@ impl ChatService {
         }
 
         message.delete(now);
-        self.chats.save_message(&message).await?;
+        self.messages.save_message(&message).await?;
         self.events
             .emit(DomainEvent::MessageDeleted {
                 message_id,
@@ -396,8 +416,7 @@ impl ChatService {
     /// # Errors
     /// Returns `Forbidden` if the actor is not active or is not the sender within
     /// the grace window, `NotFound` if the message does not exist, `Conflict` if
-    /// the message is deleted or is an announcement, a repository error if the
-    /// datastore is unavailable.
+    /// the message is deleted or is an announcement, a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, channel_id = ?channel_id, message_id = ?message_id))]
     pub async fn edit_message(
         &self,
@@ -408,7 +427,7 @@ impl ChatService {
     ) -> Result<Message> {
         self.perms.require_active(actor).await?;
         let mut message = self
-            .chats
+            .messages
             .find_message(channel_id, message_id)
             .await?
             .ok_or(Error::NotFound("message"))?;
@@ -426,7 +445,7 @@ impl ChatService {
         }
 
         message.edit(body, now);
-        self.chats.save_message(&message).await?;
+        self.messages.save_message(&message).await?;
         self.events
             .emit(DomainEvent::MessageEdited {
                 message_id,
@@ -446,13 +465,12 @@ impl ChatService {
     ///
     /// # Errors
     /// Returns `Forbidden` if the actor is not active or cannot view the channel,
-    /// `NotFound` if the channel does not exist, or a repository error if the
-    /// datastore is unavailable.
+    /// `NotFound` if the channel does not exist, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, channel_id = ?channel_id))]
     pub async fn ensure_can_view(&self, actor: UserId, channel_id: ChannelId) -> Result<()> {
         self.perms.require_active(actor).await?;
         let channel = self
-            .chats
+            .channels
             .find_channel(channel_id)
             .await?
             .ok_or(Error::NotFound("channel"))?;
@@ -464,33 +482,20 @@ impl ChatService {
     ///
     /// # Errors
     /// Returns `Forbidden` if the actor is not active or cannot view the channel,
-    /// `NotFound` if the channel does not exist, or a repository error if the
-    /// datastore is unavailable.
+    /// `NotFound` if the channel does not exist, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, channel_id = ?channel_id))]
     pub async fn mark_read(&self, actor: UserId, channel_id: ChannelId) -> Result<()> {
         self.perms.require_active(actor).await?;
         let channel = self
-            .chats
+            .channels
             .find_channel(channel_id)
             .await?
             .ok_or(Error::NotFound("channel"))?;
         self.perms.require_can_view_channel(actor, &channel).await?;
         let now = OffsetDateTime::now_utc();
-        self.chats.update_last_read(actor, channel_id, now).await?;
+        self.channels
+            .update_last_read(actor, channel_id, now)
+            .await?;
         Ok(())
     }
-}
-
-/// Recover the creation timestamp embedded in a `UUIDv7` ID. Used for the
-/// sender grace window since `Message` doesn't store `created_at`; the time is
-/// implicit in the id. Ids are store-sourced, so a non-v7 row falls back to
-/// the epoch (grace window treated as long expired) instead of panicking.
-fn uuid_v7_created_at(id: Uuid) -> OffsetDateTime {
-    id.get_timestamp()
-        .and_then(|ts| {
-            let (secs, nanos) = ts.to_unix();
-            let total_nanos = i128::from(secs) * 1_000_000_000 + i128::from(nanos);
-            OffsetDateTime::from_unix_timestamp_nanos(total_nanos).ok()
-        })
-        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }

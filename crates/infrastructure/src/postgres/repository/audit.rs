@@ -12,6 +12,9 @@ use domain::{
 
 use crate::postgres::{enums::SqlAuditAction, mappers};
 
+/// [`AuditRepository`] over `audit.audit_log`. Append-only, and
+/// `append_dedup` keys on the outbox `event_id`, so a redelivery after a crash
+/// writes one row, not two.
 pub struct PgAuditRepo {
     pool: PgPool,
 }
@@ -51,8 +54,7 @@ impl From<AuditRow> for AuditLog {
 impl AuditRepository for PgAuditRepo {
     #[tracing::instrument(skip_all)]
     async fn append_dedup(&self, e: &AuditLog, event_id: Uuid) -> Result<(), RepositoryError> {
-        // Immutable append (invariant 5): plain INSERT, no UPSERT. The event_id
-        // conflict no-op makes a redelivered projection exactly-once.
+        // immutable append (invariant 5); event_id conflict no-op makes redelivery exactly-once
         let action = SqlAuditAction::from(e.action);
         sqlx::query!(
             r#"INSERT INTO audit.audit_log
@@ -115,7 +117,7 @@ impl AuditRepository for PgAuditRepo {
         limit: u32,
         before: Option<OffsetDateTime>,
     ) -> Result<Vec<AuditLog>, RepositoryError> {
-        // Global admin feed (idx_audit_log_occurred); NULL `before` is the first page, else page back by time.
+        // global admin feed (idx_audit_log_occurred); NULL `before` = first page
         let rows = sqlx::query_as!(
             AuditRow,
             r#"SELECT

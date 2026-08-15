@@ -1,6 +1,7 @@
-//! Project detail: status transitions, collaborator management, group invitations, and the project's requests.
+//! Project detail: status transitions, collaborator management, group
+//! invitations, and the project's requests.
 
-use leptos::{ev::MouseEvent, prelude::*, task};
+use leptos::{ev::MouseEvent, prelude::*};
 use leptos_router::components::A;
 use uuid::Uuid;
 
@@ -28,6 +29,7 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, space, typography};
 use crate::util::format;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::mutate_versioned;
 
 #[derive(Clone, Copy)]
 enum StatusTarget {
@@ -46,214 +48,6 @@ impl StatusTarget {
             Self::Complete => ProjectStatus::Completed,
             Self::Cancel => ProjectStatus::Cancelled,
         }
-    }
-}
-
-#[component]
-pub fn ProjectDetail(#[prop(into)] id: Signal<Option<ProjectId>>) -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let auth = use_context::<AuthState>().expect("AuthState context");
-    let detail: Loadable<ProjectDetailDto> = Loadable::new();
-    let requests: Loadable<Vec<RequestDto>> = Loadable::new();
-    let reload = RwSignal::new(0u32);
-    let invite_open = RwSignal::new(false);
-    let busy = RwSignal::new(false);
-    let confirm_remove = RwSignal::new(None::<(GroupId, String)>);
-    let confirm_revoke = RwSignal::new(None::<(ProjectInviteId, String)>);
-
-    Effect::new(move |_| {
-        let _ = reload.get();
-        if let Some(pid) = id.get() {
-            load::load(detail, api::get(pid));
-            load::load(
-                requests,
-                crate::features::requests::api::list_for_project(pid, None),
-            );
-        }
-    });
-
-    let run = move |target: StatusTarget| {
-        let Some(pid) = id.get_untracked() else {
-            return;
-        };
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        let req = ChangeProjectStatusRequest {
-            status: target.status(),
-        };
-        task::spawn_local(async move {
-            match api::change_status(pid, &req).await {
-                Ok(_) => {
-                    toast.success("Project updated");
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        reload.update(|n| *n += 1);
-                    }
-                }
-            }
-            busy.set(false);
-        });
-    };
-
-    // Rows only stage the target; the mutation runs from the confirm dialog.
-    let request_remove = move |gid: GroupId, name: String| confirm_remove.set(Some((gid, name)));
-    let request_revoke =
-        move |iid: ProjectInviteId, name: String| confirm_revoke.set(Some((iid, name)));
-
-    let remove_collab = Callback::new(move |()| {
-        let Some((gid, _)) = confirm_remove.get_untracked() else {
-            return;
-        };
-        let Some(pid) = id.get_untracked() else {
-            return;
-        };
-        task::spawn_local(async move {
-            match api::remove_collaborator(pid, gid).await {
-                Ok(()) => {
-                    toast.success("Collaborator removed");
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        reload.update(|n| *n += 1);
-                    }
-                }
-            }
-        });
-    });
-
-    let revoke = Callback::new(move |()| {
-        let Some((iid, _)) = confirm_revoke.get_untracked() else {
-            return;
-        };
-        task::spawn_local(async move {
-            match api::revoke_invite(iid).await {
-                Ok(_) => {
-                    toast.success("Invite revoked");
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        reload.update(|n| *n += 1);
-                    }
-                }
-            }
-        });
-    });
-
-    let open_invite = Callback::new(move |_| invite_open.set(true));
-    let invited = Callback::new(move |()| reload.update(|n| *n += 1));
-
-    view! {
-        <Stack gap=Gap::Lg>
-            {ui::back_link("/projects", "Back to projects")}
-            {move || match detail.get() {
-                None => load::note("Loading project…"),
-                Some(Err(e)) => load::load_error(&e),
-                Some(Ok(d)) => {
-                    let status = d.project.status;
-                    let progress = d.project.progress;
-                    let title_v = ui::page_title(&d.project.name);
-                    let owner = d.project.owner_group.name.clone();
-                    let desc_v = ui::desc_block(&d.project.description);
-                    let owner_gid = d.project.owner_group.id;
-                    // Server rules: status/collaborators/invites = owner-group
-                    // leader; progress = leader or sub-leader.
-                    let can_manage = auth.is_leader_of(owner_gid);
-                    let can_edit_progress = auth.leads_or_subleads(owner_gid);
-                    let actions_v = if can_manage {
-                        status_bar(status, run, busy.into())
-                    } else {
-                        ().into_any()
-                    };
-                    let collab_v = collaborators_card(&d, request_remove, open_invite, can_manage);
-                    let invites_v = pending_invites_card(&d, request_revoke, can_manage);
-                    let progress_editor = if can_edit_progress {
-                        if let Some(pid) = id.get_untracked() {
-                            let saving = RwSignal::new(false);
-                            let on_save = Callback::new(move |p: u8| {
-                                saving.set(true);
-                                task::spawn_local(async move {
-                                    match api::set_progress(pid, p).await {
-                                        Ok(_) => {
-                                            toast.success("Progress updated");
-                                            reload.update(|n| *n += 1);
-                                        }
-                                        Err(e) => {
-                                            if toast.error_or_conflict(&e) {
-                                                reload.update(|n| *n += 1);
-                                            }
-                                        }
-                                    }
-                                    saving.set(false);
-                                });
-                            });
-                            view! { <ProgressEditor initial=progress on_save=on_save saving=saving /> }.into_any()
-                        } else {
-                            ().into_any()
-                        }
-                    } else {
-                        ().into_any()
-                    };
-                    view! {
-                        <Stack gap=Gap::Lg>
-                            <Card>
-                                <Stack gap=Gap::Md>
-                                    <Cluster gap=Gap::Sm justify="space-between".to_string()>
-                                        {title_v}
-                                        <Badge variant=format::project_status_variant(status)>{status.label()}</Badge>
-                                    </Cluster>
-                                    {ui::subtle(&format!("Owned by {owner}"))}
-                                    {ui::progress_row(progress)}
-                                    {desc_v}
-                                </Stack>
-                            </Card>
-                            {actions_v}
-                            {progress_editor}
-                            {collab_v}
-                            {invites_v}
-                            <ProjectRequests requests=requests />
-                        </Stack>
-                    }.into_any()
-                }
-            }}
-            <AuditTrailPanel
-                id=Signal::derive(move || id.get().map(|p| p.0))
-                kind=TrailKind::Project
-                refresh=reload
-            />
-            <InviteGroupDialog open=invite_open id=id on_invited=invited />
-            <ConfirmDialog
-                open=Signal::derive(move || confirm_remove.get().is_some())
-                title="Remove collaborator"
-                message=Signal::derive(move || {
-                    confirm_remove
-                        .get()
-                        .map(|(_, name)| format!("Remove {name} from this project? Their access ends immediately."))
-                        .unwrap_or_default()
-                })
-                confirm_label="Remove"
-                on_confirm=remove_collab
-                on_close=Callback::new(move |()| confirm_remove.set(None))
-            />
-            <ConfirmDialog
-                open=Signal::derive(move || confirm_revoke.get().is_some())
-                title="Revoke invite"
-                message=Signal::derive(move || {
-                    confirm_revoke
-                        .get()
-                        .map(|(_, name)| format!("Revoke the pending invite for {name}?"))
-                        .unwrap_or_default()
-                })
-                confirm_label="Revoke"
-                on_confirm=revoke
-                on_close=Callback::new(move |()| confirm_revoke.set(None))
-            />
-        </Stack>
     }
 }
 
@@ -443,9 +237,6 @@ fn InviteGroupDialog(
         Signal::derive(move || group.get().map(|g| g.0.to_string()).unwrap_or_default());
 
     let confirm = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
         let Some(gid) = group.get_untracked() else {
             toast.error("Pick a group to invite.");
             return;
@@ -453,25 +244,22 @@ fn InviteGroupDialog(
         let Some(pid) = id.get_untracked() else {
             return;
         };
-        submitting.set(true);
         let req = InviteGroupRequest { group_id: gid };
-        task::spawn_local(async move {
-            match api::invite_group(pid, &req).await {
-                Ok(_) => {
-                    toast.success("Group invited");
-                    group.set(None);
-                    open.set(false);
-                    on_invited.run(());
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        open.set(false);
-                        on_invited.run(());
-                    }
-                }
-            }
-            submitting.set(false);
-        });
+        mutate_versioned(
+            submitting,
+            toast,
+            async move { api::invite_group(pid, &req).await },
+            move |_| {
+                toast.success("Group invited");
+                group.set(None);
+                open.set(false);
+                on_invited.run(());
+            },
+            move || {
+                open.set(false);
+                on_invited.run(());
+            },
+        );
     });
 
     view! {
@@ -495,5 +283,195 @@ fn InviteGroupDialog(
                 </Button>
             </DialogFooter>
         </Dialog>
+    }
+}
+
+#[component]
+pub fn ProjectDetail(#[prop(into)] id: Signal<Option<ProjectId>>) -> impl IntoView {
+    let toast = use_context::<ToastState>().expect("ToastState context");
+    let auth = use_context::<AuthState>().expect("AuthState context");
+    let detail: Loadable<ProjectDetailDto> = Loadable::new();
+    let requests: Loadable<Vec<RequestDto>> = Loadable::new();
+    let reload = RwSignal::new(0u32);
+    let invite_open = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let removing = RwSignal::new(false);
+    let revoking = RwSignal::new(false);
+    let confirm_remove = RwSignal::new(None::<(GroupId, String)>);
+    let confirm_revoke = RwSignal::new(None::<(ProjectInviteId, String)>);
+
+    Effect::new(move |_| {
+        let _ = reload.get();
+        if let Some(pid) = id.get() {
+            load::load(detail, api::get(pid));
+            load::load(
+                requests,
+                crate::features::requests::api::list_for_project(pid, None),
+            );
+        }
+    });
+
+    let run = move |target: StatusTarget| {
+        let Some(pid) = id.get_untracked() else {
+            return;
+        };
+        let req = ChangeProjectStatusRequest {
+            status: target.status(),
+        };
+        mutate_versioned(
+            busy,
+            toast,
+            async move { api::change_status(pid, &req).await },
+            move |_| {
+                toast.success("Project updated");
+                reload.update(|n| *n += 1);
+            },
+            move || reload.update(|n| *n += 1),
+        );
+    };
+
+    // Rows only stage the target; the mutation runs from the confirm dialog.
+    let request_remove = move |gid: GroupId, name: String| confirm_remove.set(Some((gid, name)));
+    let request_revoke =
+        move |iid: ProjectInviteId, name: String| confirm_revoke.set(Some((iid, name)));
+
+    let remove_collab = Callback::new(move |()| {
+        let Some((gid, _)) = confirm_remove.get_untracked() else {
+            return;
+        };
+        let Some(pid) = id.get_untracked() else {
+            return;
+        };
+        mutate_versioned(
+            removing,
+            toast,
+            api::remove_collaborator(pid, gid),
+            move |()| {
+                toast.success("Collaborator removed");
+                reload.update(|n| *n += 1);
+            },
+            move || reload.update(|n| *n += 1),
+        );
+    });
+
+    let revoke = Callback::new(move |()| {
+        let Some((iid, _)) = confirm_revoke.get_untracked() else {
+            return;
+        };
+        mutate_versioned(
+            revoking,
+            toast,
+            api::revoke_invite(iid),
+            move |_| {
+                toast.success("Invite revoked");
+                reload.update(|n| *n += 1);
+            },
+            move || reload.update(|n| *n += 1),
+        );
+    });
+
+    let open_invite = Callback::new(move |_| invite_open.set(true));
+    let invited = Callback::new(move |()| reload.update(|n| *n += 1));
+
+    view! {
+        <Stack gap=Gap::Lg>
+            {ui::back_link("/projects", "Back to projects")}
+            {move || match detail.get() {
+                None => load::note("Loading project…"),
+                Some(Err(e)) => load::load_error(&e),
+                Some(Ok(d)) => {
+                    let status = d.project.status;
+                    let progress = d.project.progress;
+                    let title_v = ui::page_title(&d.project.name);
+                    let owner = d.project.owner_group.name.clone();
+                    let desc_v = ui::desc_block(&d.project.description);
+                    let owner_gid = d.project.owner_group.id;
+                    // server rule: status/collab/invites = leader; progress = +sub-leader
+                    let can_manage = auth.is_leader_of(owner_gid);
+                    let can_edit_progress = auth.leads_or_subleads(owner_gid);
+                    let actions_v = if can_manage {
+                        status_bar(status, run, busy.into())
+                    } else {
+                        ().into_any()
+                    };
+                    let collab_v = collaborators_card(&d, request_remove, open_invite, can_manage);
+                    let invites_v = pending_invites_card(&d, request_revoke, can_manage);
+                    let progress_editor = if can_edit_progress {
+                        if let Some(pid) = id.get_untracked() {
+                            let saving = RwSignal::new(false);
+                            let on_save = Callback::new(move |p: u8| {
+                                mutate_versioned(
+                                    saving,
+                                    toast,
+                                    api::set_progress(pid, p),
+                                    move |_| {
+                                        toast.success("Progress updated");
+                                        reload.update(|n| *n += 1);
+                                    },
+                                    move || reload.update(|n| *n += 1),
+                                );
+                            });
+                            view! { <ProgressEditor initial=progress on_save=on_save saving=saving /> }.into_any()
+                        } else {
+                            ().into_any()
+                        }
+                    } else {
+                        ().into_any()
+                    };
+                    view! {
+                        <Stack gap=Gap::Lg>
+                            <Card>
+                                <Stack gap=Gap::Md>
+                                    <Cluster gap=Gap::Sm justify="space-between".to_string()>
+                                        {title_v}
+                                        <Badge variant=format::project_status_variant(status)>{status.label()}</Badge>
+                                    </Cluster>
+                                    {ui::subtle(&format!("Owned by {owner}"))}
+                                    {ui::progress_row(progress)}
+                                    {desc_v}
+                                </Stack>
+                            </Card>
+                            {actions_v}
+                            {progress_editor}
+                            {collab_v}
+                            {invites_v}
+                            <ProjectRequests requests=requests />
+                        </Stack>
+                    }.into_any()
+                }
+            }}
+            <AuditTrailPanel
+                id=Signal::derive(move || id.get().map(|p| p.0))
+                kind=TrailKind::Project
+                refresh=reload
+            />
+            <InviteGroupDialog open=invite_open id=id on_invited=invited />
+            <ConfirmDialog
+                open=Signal::derive(move || confirm_remove.get().is_some())
+                title="Remove collaborator"
+                message=Signal::derive(move || {
+                    confirm_remove
+                        .get()
+                        .map(|(_, name)| format!("Remove {name} from this project? Their access ends immediately."))
+                        .unwrap_or_default()
+                })
+                confirm_label="Remove"
+                on_confirm=remove_collab
+                on_close=Callback::new(move |()| confirm_remove.set(None))
+            />
+            <ConfirmDialog
+                open=Signal::derive(move || confirm_revoke.get().is_some())
+                title="Revoke invite"
+                message=Signal::derive(move || {
+                    confirm_revoke
+                        .get()
+                        .map(|(_, name)| format!("Revoke the pending invite for {name}?"))
+                        .unwrap_or_default()
+                })
+                confirm_label="Revoke"
+                on_confirm=revoke
+                on_close=Callback::new(move |()| confirm_revoke.set(None))
+            />
+        </Stack>
     }
 }

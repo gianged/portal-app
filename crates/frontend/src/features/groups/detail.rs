@@ -24,151 +24,7 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, space, typography};
 use crate::util::format;
 use crate::util::load::{self, Loadable};
-
-#[component]
-pub fn GroupDetail(#[prop(into)] id: Signal<Option<GroupId>>) -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let detail: Loadable<GroupDetailDto> = Loadable::new();
-    let reload = RwSignal::new(0u32);
-    let add_open = RwSignal::new(false);
-    let transfer_open = RwSignal::new(false);
-
-    Effect::new(move |_| {
-        let _ = reload.get();
-        if let Some(gid) = id.get() {
-            load::load(detail, api::get(gid));
-        }
-    });
-
-    let do_change_role = move |uid: UserId, role: GroupRole| {
-        let Some(gid) = id.get_untracked() else {
-            return;
-        };
-        let req = ChangeMemberRoleRequest { role };
-        task::spawn_local(async move {
-            match api::change_role(gid, uid, &req).await {
-                Ok(_) => {
-                    toast.success("Role updated");
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        reload.update(|n| *n += 1);
-                    }
-                }
-            }
-        });
-    };
-    let do_remove = move |uid: UserId| {
-        let Some(gid) = id.get_untracked() else {
-            return;
-        };
-        task::spawn_local(async move {
-            match api::remove_member(gid, uid).await {
-                Ok(()) => {
-                    toast.success("Member removed");
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        reload.update(|n| *n += 1);
-                    }
-                }
-            }
-        });
-    };
-
-    let open_add = Callback::new(move |_| add_open.set(true));
-    let open_transfer = Callback::new(move |_| transfer_open.set(true));
-    let added = Callback::new(move |()| reload.update(|n| *n += 1));
-    let transferred = Callback::new(move |()| reload.update(|n| *n += 1));
-
-    // Current leader id, for the transfer-leadership "from".
-    let current_leader = Signal::derive(move || {
-        detail.get().and_then(Result::ok).and_then(|d| {
-            d.members
-                .iter()
-                .find(|m| m.role == GroupRole::Leader)
-                .map(|m| m.user.id)
-        })
-    });
-
-    view! {
-        <Stack gap=Gap::Lg>
-            {ui::back_link("/groups", "Back to groups")}
-            {move || match detail.get() {
-                None => load::note("Loading group…"),
-                Some(Err(e)) => load::load_error(&e),
-                Some(Ok(d)) => {
-                    let title_v = ui::page_title(&d.group.name);
-                    let kind = d.group.kind;
-                    let count = d.group.member_count;
-                    let desc = d.group.description.clone();
-                    let roster_v = roster_card(&d, do_change_role, do_remove, open_add, open_transfer);
-                    view! {
-                        <Stack gap=Gap::Lg>
-                            <Card>
-                                <Stack gap=Gap::Sm>
-                                    <Cluster gap=Gap::Sm justify="space-between".to_string()>
-                                        {title_v}
-                                        {match kind {
-                                            GroupKind::It => view! { <Badge variant=BadgeVariant::Accent>"IT"</Badge> }.into_any(),
-                                            GroupKind::Standard => ().into_any(),
-                                        }}
-                                    </Cluster>
-                                    {ui::subtle(&format!("{count} members"))}
-                                    {if desc.is_empty() { ().into_any() } else {
-                                        let cls = theme::class(format!(
-                                            "font-family: {ff}; font-size: {fs}; color: {c};",
-                                            ff = typography::FONT_SANS, fs = typography::TEXT_SMALL, c = color::TEXT,
-                                        ));
-                                        view! { <p class=cls>{desc}</p> }.into_any()
-                                    }}
-                                </Stack>
-                            </Card>
-                            {roster_v}
-                        </Stack>
-                    }.into_any()
-                }
-            }}
-            <AddMemberDialog open=add_open id=id on_added=added />
-            <TransferDialog open=transfer_open id=id from=current_leader on_transferred=transferred />
-        </Stack>
-    }
-}
-
-fn roster_card(
-    detail: &GroupDetailDto,
-    change_role: impl Fn(UserId, GroupRole) + Copy + Send + Sync + 'static,
-    remove: impl Fn(UserId) + Copy + Send + Sync + 'static,
-    open_add: Callback<MouseEvent>,
-    open_transfer: Callback<MouseEvent>,
-) -> AnyView {
-    let rows = detail
-        .members
-        .iter()
-        .map(|m| member_row(m, change_role, remove))
-        .collect_view();
-    view! {
-        <Card>
-            <Stack gap=Gap::Md>
-                <Cluster gap=Gap::Sm justify="space-between".to_string()>
-                    {ui::section_heading("Members")}
-                    <Cluster gap=Gap::Xs>
-                        <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm on_click=open_transfer>
-                            <Icon name=IconName::Crown size=14 /> "Transfer lead"
-                        </Button>
-                        <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=open_add>
-                            <Icon name=IconName::Plus size=14 /> "Add member"
-                        </Button>
-                    </Cluster>
-                </Cluster>
-                <div>{rows}</div>
-            </Stack>
-        </Card>
-    }
-    .into_any()
-}
+use crate::util::mutate::{Invalidate, mutate_versioned};
 
 fn member_row(
     m: &MembershipDto,
@@ -224,6 +80,39 @@ fn member_row(
     .into_any()
 }
 
+fn roster_card(
+    detail: &GroupDetailDto,
+    change_role: impl Fn(UserId, GroupRole) + Copy + Send + Sync + 'static,
+    remove: impl Fn(UserId) + Copy + Send + Sync + 'static,
+    open_add: Callback<MouseEvent>,
+    open_transfer: Callback<MouseEvent>,
+) -> AnyView {
+    let rows = detail
+        .members
+        .iter()
+        .map(|m| member_row(m, change_role, remove))
+        .collect_view();
+    view! {
+        <Card>
+            <Stack gap=Gap::Md>
+                <Cluster gap=Gap::Sm justify="space-between".to_string()>
+                    {ui::section_heading("Members")}
+                    <Cluster gap=Gap::Xs>
+                        <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm on_click=open_transfer>
+                            <Icon name=IconName::Crown size=14 /> "Transfer lead"
+                        </Button>
+                        <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=open_add>
+                            <Icon name=IconName::Plus size=14 /> "Add member"
+                        </Button>
+                    </Cluster>
+                </Cluster>
+                <div>{rows}</div>
+            </Stack>
+        </Card>
+    }
+    .into_any()
+}
+
 #[component]
 fn AddMemberDialog(
     open: RwSignal<bool>,
@@ -244,9 +133,6 @@ fn AddMemberDialog(
     let role_value = Signal::derive(move || role.get().as_str().to_owned());
 
     let confirm = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
         let Some(uid) = target.get_untracked() else {
             toast.error("Pick a person to add.");
             return;
@@ -258,28 +144,25 @@ fn AddMemberDialog(
             user_id: uid,
             role: role.get_untracked(),
         };
-        submitting.set(true);
-        task::spawn_local(async move {
-            match api::add_member(gid, &req).await {
-                Ok(added) => {
-                    if added.authz_pending {
-                        toast.success("Member added; permissions are still syncing");
-                    } else {
-                        toast.success("Member added");
-                    }
-                    target.set(None);
-                    open.set(false);
-                    on_added.run(());
+        mutate_versioned(
+            submitting,
+            toast,
+            async move { api::add_member(gid, &req).await },
+            move |added: MembershipDto| {
+                if added.authz_pending {
+                    toast.success("Member added; permissions are still syncing");
+                } else {
+                    toast.success("Member added");
                 }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        open.set(false);
-                        on_added.run(());
-                    }
-                }
-            }
-            submitting.set(false);
-        });
+                target.set(None);
+                open.set(false);
+                on_added.run(());
+            },
+            move || {
+                open.set(false);
+                on_added.run(());
+            },
+        );
     });
 
     view! {
@@ -324,9 +207,6 @@ fn TransferDialog(
     let on_select = Callback::new(move |u: UserId| target.set(Some(u)));
 
     let confirm = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
         let Some(to) = target.get_untracked() else {
             toast.error("Pick the new leader.");
             return;
@@ -338,24 +218,21 @@ fn TransferDialog(
         let Some(gid) = id.get_untracked() else {
             return;
         };
-        submitting.set(true);
-        task::spawn_local(async move {
-            match api::transfer_leadership(gid, from, to).await {
-                Ok(()) => {
-                    toast.success("Leadership transferred");
-                    target.set(None);
-                    open.set(false);
-                    on_transferred.run(());
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        open.set(false);
-                        on_transferred.run(());
-                    }
-                }
-            }
-            submitting.set(false);
-        });
+        mutate_versioned(
+            submitting,
+            toast,
+            api::transfer_leadership(gid, from, to),
+            move |()| {
+                toast.success("Leadership transferred");
+                target.set(None);
+                open.set(false);
+                on_transferred.run(());
+            },
+            move || {
+                open.set(false);
+                on_transferred.run(());
+            },
+        );
     });
 
     view! {
@@ -369,5 +246,117 @@ fn TransferDialog(
                 <Button variant=ButtonVariant::Primary on_click=confirm disabled=submitting>"Transfer"</Button>
             </DialogFooter>
         </Dialog>
+    }
+}
+
+#[component]
+pub fn GroupDetail(#[prop(into)] id: Signal<Option<GroupId>>) -> impl IntoView {
+    let toast = use_context::<ToastState>().expect("ToastState context");
+    let detail: Loadable<GroupDetailDto> = Loadable::new();
+    let reload = Invalidate::new();
+    let add_open = RwSignal::new(false);
+    let transfer_open = RwSignal::new(false);
+
+    Effect::new(move |_| {
+        let _ = reload.get();
+        if let Some(gid) = id.get() {
+            load::load(detail, api::get(gid));
+        }
+    });
+
+    let do_change_role = move |uid: UserId, role: GroupRole| {
+        let Some(gid) = id.get_untracked() else {
+            return;
+        };
+        let req = ChangeMemberRoleRequest { role };
+        task::spawn_local(async move {
+            match api::change_role(gid, uid, &req).await {
+                Ok(_) => {
+                    toast.success("Role updated");
+                    reload.bump();
+                }
+                Err(e) => {
+                    if toast.error_or_conflict(&e) {
+                        reload.bump();
+                    }
+                }
+            }
+        });
+    };
+    let do_remove = move |uid: UserId| {
+        let Some(gid) = id.get_untracked() else {
+            return;
+        };
+        task::spawn_local(async move {
+            match api::remove_member(gid, uid).await {
+                Ok(()) => {
+                    toast.success("Member removed");
+                    reload.bump();
+                }
+                Err(e) => {
+                    if toast.error_or_conflict(&e) {
+                        reload.bump();
+                    }
+                }
+            }
+        });
+    };
+
+    let open_add = Callback::new(move |_| add_open.set(true));
+    let open_transfer = Callback::new(move |_| transfer_open.set(true));
+    let added = Callback::new(move |()| reload.bump());
+    let transferred = Callback::new(move |()| reload.bump());
+
+    // Current leader id, for the transfer-leadership "from".
+    let current_leader = Signal::derive(move || {
+        detail.get().and_then(Result::ok).and_then(|d| {
+            d.members
+                .iter()
+                .find(|m| m.role == GroupRole::Leader)
+                .map(|m| m.user.id)
+        })
+    });
+
+    view! {
+        <Stack gap=Gap::Lg>
+            {ui::back_link("/groups", "Back to groups")}
+            {move || match detail.get() {
+                None => load::note("Loading group…"),
+                Some(Err(e)) => load::load_error(&e),
+                Some(Ok(d)) => {
+                    let title_v = ui::page_title(&d.group.name);
+                    let kind = d.group.kind;
+                    let count = d.group.member_count;
+                    let desc = d.group.description.clone();
+                    let roster_v = roster_card(&d, do_change_role, do_remove, open_add, open_transfer);
+                    view! {
+                        <Stack gap=Gap::Lg>
+                            <Card>
+                                <Stack gap=Gap::Sm>
+                                    <Cluster gap=Gap::Sm justify="space-between".to_string()>
+                                        {title_v}
+                                        {match kind {
+                                            GroupKind::It => view! { <Badge variant=BadgeVariant::Accent>"IT"</Badge> }.into_any(),
+                                            GroupKind::Standard => ().into_any(),
+                                        }}
+                                    </Cluster>
+                                    {ui::subtle(&format!("{count} members"))}
+                                    {if desc.is_empty() { ().into_any() } else {
+                                        let cls = theme::class(format!(
+                                            "font-family: {ff}; font-size: {fs}; color: {c};",
+                                            ff = typography::FONT_SANS, fs = typography::TEXT_SMALL, c = color::TEXT,
+                                        ));
+                                        view! { <p class=cls>{desc}</p> }.into_any()
+                                    }}
+                                </Stack>
+                            </Card>
+                            {roster_v}
+                        </Stack>
+                    }.into_any()
+                }
+            }}
+            <AddMemberDialog open=add_open id=id on_added=added />
+            <TransferDialog open=transfer_open id=id from=current_leader on_transferred=transferred />
+        </Stack>
     }
 }

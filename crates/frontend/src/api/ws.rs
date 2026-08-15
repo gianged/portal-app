@@ -49,105 +49,6 @@ impl Default for WsClient {
     }
 }
 
-impl WsClient {
-    /// Create the handle without opening a socket. Provided at the app root;
-    /// [`start`](Self::start) is deferred until the session is authenticated so a
-    /// logged-out client never reconnect-loops against a 401 upgrade.
-    #[must_use]
-    pub fn new() -> Self {
-        let (tx, rx) = mpsc::unbounded::<ClientFrame>();
-        Self {
-            tx: StoredValue::new(tx),
-            rx: StoredValue::new(Some(rx)),
-            started: RwSignal::new(false),
-            generation: StoredValue::new(0),
-            subscriptions: StoredValue::new(Vec::new()),
-            handlers: StoredValue::new_local(Vec::new()),
-            next_handler_id: StoredValue::new(0),
-            connected: RwSignal::new(false),
-        }
-    }
-
-    /// Open the socket and spawn the read/reconnect task. Idempotent: safe to
-    /// call from an effect that fires whenever auth resolves.
-    pub fn start(&self) {
-        if self.started.get_untracked() {
-            return;
-        }
-        let Some(rx) = self.rx.try_update_value(Option::take).flatten() else {
-            return;
-        };
-        self.started.set(true);
-        task::spawn_local(run(*self, rx, self.generation.get_value()));
-    }
-
-    /// Close the socket and halt the reconnect loop; a later [`start`](Self::start)
-    /// (next login) begins fresh. Frame handlers stay registered.
-    pub fn stop(&self) {
-        if !self.started.get_untracked() {
-            return;
-        }
-        // Bumping the generation retires the run task; dropping the old sender
-        // wakes it immediately so the socket closes.
-        self.generation.update_value(|g| *g += 1);
-        let (tx, rx) = mpsc::unbounded::<ClientFrame>();
-        self.tx.set_value(tx);
-        self.rx.set_value(Some(rx));
-        self.subscriptions.update_value(Vec::clear);
-        self.connected.set(false);
-        self.started.set(false);
-    }
-
-    /// Queue a frame for delivery. Frames sent while reconnecting are buffered and
-    /// flushed once the socket is back. Errors (channel closed) are swallowed since
-    /// chat actions have a REST fallback.
-    pub fn send(&self, frame: ClientFrame) {
-        match &frame {
-            ClientFrame::Subscribe { channel_id } => {
-                let cid = *channel_id;
-                self.subscriptions.update_value(|subs| {
-                    if !subs.contains(&cid) {
-                        subs.push(cid);
-                    }
-                });
-            }
-            ClientFrame::Unsubscribe { channel_id } => {
-                let cid = *channel_id;
-                self.subscriptions
-                    .update_value(|subs| subs.retain(|c| *c != cid));
-            }
-            _ => {}
-        }
-        self.tx.with_value(|tx| {
-            let _ = tx.unbounded_send(frame);
-        });
-    }
-
-    /// Register `handler` for every incoming server frame; returns an id for
-    /// [`off_frame`](Self::off_frame). Handlers survive [`stop`](Self::stop).
-    #[must_use]
-    pub fn on_frame(&self, handler: impl Fn(&ServerFrame) + 'static) -> u64 {
-        let id = self.next_handler_id.get_value();
-        self.next_handler_id.set_value(id + 1);
-        self.handlers
-            .update_value(|hs| hs.push((id, Rc::new(handler))));
-        id
-    }
-
-    /// Remove a handler registered with [`on_frame`](Self::on_frame).
-    pub fn off_frame(&self, id: u64) {
-        self.handlers
-            .update_value(|hs| hs.retain(|(hid, _)| *hid != id));
-    }
-
-    // Snapshot the registry so a handler may (un)register during dispatch.
-    fn dispatch(&self, frame: &ServerFrame) {
-        for (_, handler) in self.handlers.get_value() {
-            handler(frame);
-        }
-    }
-}
-
 /// The websocket URL on the current origin (`/api/chat/ws`, which the Trunk proxy
 /// and the server's `/api/v1` mount resolve to `/api/v1/chat/ws`).
 fn ws_url() -> String {
@@ -161,6 +62,15 @@ fn ws_url() -> String {
     };
     let host = loc.host().unwrap_or_default();
     format!("{scheme}://{host}/api/chat/ws")
+}
+
+impl WsClient {
+    // Snapshot the registry so a handler may (un)register during dispatch.
+    fn dispatch(&self, frame: &ServerFrame) {
+        for (_, handler) in self.handlers.get_value() {
+            handler(frame);
+        }
+    }
 }
 
 /// Owns the socket for one [`WsClient::start`] generation: connect, replay
@@ -178,8 +88,7 @@ async fn run(client: WsClient, mut rx: UnboundedReceiver<ClientFrame>, my_gen: u
                 backoff = BACKOFF_MIN_MS;
                 client.connected.set(true);
                 let (mut write, read) = ws.split();
-                // `select!` needs fused futures; the split read half isn't a
-                // `FusedStream`, so fuse it (the receiver already is).
+                // `select!` needs fused futures; split read half isn't a `FusedStream`
                 let mut read = read.fuse();
                 // Server-side subscriptions die with the old connection; replay.
                 for channel_id in client.subscriptions.get_value() {
@@ -229,5 +138,96 @@ async fn run(client: WsClient, mut rx: UnboundedReceiver<ClientFrame>, my_gen: u
         }
         TimeoutFuture::new(backoff).await;
         backoff = (backoff * 2).min(BACKOFF_MAX_MS);
+    }
+}
+
+impl WsClient {
+    /// Create the handle without opening a socket. Provided at the app root;
+    /// [`start`](Self::start) is deferred until the session is authenticated so a
+    /// logged-out client never reconnect-loops against a 401 upgrade.
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded::<ClientFrame>();
+        Self {
+            tx: StoredValue::new(tx),
+            rx: StoredValue::new(Some(rx)),
+            started: RwSignal::new(false),
+            generation: StoredValue::new(0),
+            subscriptions: StoredValue::new(Vec::new()),
+            handlers: StoredValue::new_local(Vec::new()),
+            next_handler_id: StoredValue::new(0),
+            connected: RwSignal::new(false),
+        }
+    }
+
+    /// Open the socket and spawn the read/reconnect task. Idempotent: safe to
+    /// call from an effect that fires whenever auth resolves.
+    pub fn start(&self) {
+        if self.started.get_untracked() {
+            return;
+        }
+        let Some(rx) = self.rx.try_update_value(Option::take).flatten() else {
+            return;
+        };
+        self.started.set(true);
+        task::spawn_local(run(*self, rx, self.generation.get_value()));
+    }
+
+    /// Close the socket and halt the reconnect loop; a later [`start`](Self::start)
+    /// (next login) begins fresh. Frame handlers stay registered.
+    pub fn stop(&self) {
+        if !self.started.get_untracked() {
+            return;
+        }
+        // generation bump retires run task; sender drop wakes it, socket closes
+        self.generation.update_value(|g| *g += 1);
+        let (tx, rx) = mpsc::unbounded::<ClientFrame>();
+        self.tx.set_value(tx);
+        self.rx.set_value(Some(rx));
+        self.subscriptions.update_value(Vec::clear);
+        self.connected.set(false);
+        self.started.set(false);
+    }
+
+    /// Queue a frame for delivery. Frames sent while reconnecting are buffered and
+    /// flushed once the socket is back. Errors (channel closed) are swallowed since
+    /// chat actions have a REST fallback.
+    pub fn send(&self, frame: ClientFrame) {
+        match &frame {
+            ClientFrame::Subscribe { channel_id } => {
+                let cid = *channel_id;
+                self.subscriptions.update_value(|subs| {
+                    if !subs.contains(&cid) {
+                        subs.push(cid);
+                    }
+                });
+            }
+            ClientFrame::Unsubscribe { channel_id } => {
+                let cid = *channel_id;
+                self.subscriptions
+                    .update_value(|subs| subs.retain(|c| *c != cid));
+            }
+            _ => {}
+        }
+        self.tx.with_value(|tx| {
+            let _ = tx.unbounded_send(frame);
+        });
+    }
+
+    /// Register `handler` for every incoming server frame; returns an id for
+    /// [`off_frame`](Self::off_frame). Handlers survive [`stop`](Self::stop).
+    #[must_use]
+    pub fn on_frame(&self, handler: impl Fn(&ServerFrame) + 'static) -> u64 {
+        let id = self.next_handler_id.get_value();
+        self.next_handler_id.set_value(id + 1);
+        self.handlers
+            .update_value(|hs| hs.push((id, Rc::new(handler))));
+        id
+    }
+
+    /// Remove a handler registered with [`on_frame`](Self::on_frame).
+    pub fn off_frame(&self, id: u64) {
+        self.handlers
+            .update_value(|hs| hs.retain(|(hid, _)| *hid != id));
     }
 }

@@ -19,52 +19,101 @@ pub struct AuditProjector {
     outbox: Arc<dyn OutboxRepository>,
 }
 
-impl AuditProjector {
-    #[must_use]
-    pub fn new(audit: Arc<dyn AuditRepository>, outbox: Arc<dyn OutboxRepository>) -> Self {
-        Self { audit, outbox }
-    }
-
-    /// Drains up to `batch` unprocessed outbox records into the audit log,
-    /// returning how many were settled. Audit rows dedup on the record id, so
-    /// a redelivery after a crash between append and mark is exactly-once end
-    /// to end. Events that do not project (no audit mapping) are settled too.
-    ///
-    /// # Errors
-    /// Returns a repository error if reading, appending, or marking fails; the
-    /// next drain re-claims whatever was not marked.
-    #[tracing::instrument(skip_all)]
-    pub async fn drain(&self, batch: u32) -> Result<usize> {
-        let records = self.outbox.claim_unprocessed(batch).await?;
-        let settled = records.len();
-        for record in records {
-            match serde_json::from_slice::<DomainEvent>(&record.payload) {
-                Ok(event) => {
-                    if let Some(entry) = project(&event) {
-                        self.audit.append_dedup(&entry, record.id).await?;
-                    }
-                }
-                // A poison row can never project; settle it so it cannot wedge
-                // the head of the backlog.
-                Err(e) => {
-                    tracing::error!(id = %record.id, error = %e,
-                        "undecodable outbox event; dropping");
-                }
-            }
-            self.outbox.mark_processed(record.id).await?;
-        }
-        Ok(settled)
+/// Variants with no audit row by design: chat and attendance carry no
+/// `auth`/`org`/`project`/`ticket` entity to log against. Exhaustive on purpose,
+/// so a new variant cannot compile until someone decides.
+const fn unaudited(event: &DomainEvent) -> bool {
+    match event {
+        DomainEvent::RequestProgressUpdated { .. }
+        | DomainEvent::MessagePosted { .. }
+        | DomainEvent::MessageEdited { .. }
+        | DomainEvent::MessageDeleted { .. }
+        | DomainEvent::AnnouncementPosted { .. }
+        | DomainEvent::AnnouncementEdited { .. }
+        | DomainEvent::AnnouncementDeleted { .. }
+        | DomainEvent::AttendancePolicyUpdated { .. }
+        | DomainEvent::DailyReportSubmitted { .. }
+        | DomainEvent::DailyReportReviewed { .. }
+        | DomainEvent::LeaveBalanceAdjusted { .. }
+        | DomainEvent::LeaveBalanceExpiring { .. }
+        | DomainEvent::DayOffRequested { .. }
+        | DomainEvent::DayOffDecided { .. }
+        | DomainEvent::DayOffCancelled { .. }
+        | DomainEvent::OvertimeRequested { .. }
+        | DomainEvent::OvertimeDecided { .. }
+        | DomainEvent::OvertimeCancelled { .. }
+        | DomainEvent::FlexRequested { .. }
+        | DomainEvent::FlexDecided { .. }
+        | DomainEvent::FlexCancelled { .. }
+        | DomainEvent::FlexMonthUnreconciled { .. } => true,
+        DomainEvent::UserCreated { .. }
+        | DomainEvent::UserActivated { .. }
+        | DomainEvent::UserDeactivated { .. }
+        | DomainEvent::UserReactivated { .. }
+        | DomainEvent::UserProfileUpdated { .. }
+        | DomainEvent::UserPasswordChanged { .. }
+        | DomainEvent::UserPasswordReset { .. }
+        | DomainEvent::GroupCreated { .. }
+        | DomainEvent::GroupDeleted { .. }
+        | DomainEvent::GroupMetadataUpdated { .. }
+        | DomainEvent::MembershipAdded { .. }
+        | DomainEvent::MembershipRoleChanged { .. }
+        | DomainEvent::MembershipDeactivated { .. }
+        | DomainEvent::LeadershipTransferred { .. }
+        | DomainEvent::ProjectCreated { .. }
+        | DomainEvent::ProjectMetadataUpdated { .. }
+        | DomainEvent::ProjectStatusChanged { .. }
+        | DomainEvent::ProjectInviteSent { .. }
+        | DomainEvent::ProjectInviteResponded { .. }
+        | DomainEvent::ProjectCollaboratorRemoved { .. }
+        | DomainEvent::RequestCreated { .. }
+        | DomainEvent::RequestMetadataUpdated { .. }
+        | DomainEvent::RequestAssigned { .. }
+        | DomainEvent::RequestStatusChanged { .. }
+        | DomainEvent::TicketRaised { .. }
+        | DomainEvent::TicketTriaged { .. }
+        | DomainEvent::TicketAssigned { .. }
+        | DomainEvent::TicketStatusChanged { .. }
+        | DomainEvent::TicketAutoClosed { .. }
+        | DomainEvent::CommentAdded { .. }
+        | DomainEvent::CommentEdited { .. }
+        | DomainEvent::CommentDeleted { .. } => false,
     }
 }
 
-/// Maps one event to its audit row, one helper per schema; `None` when the
-/// event is not projected.
-fn project(event: &DomainEvent) -> Option<AuditLog> {
-    user_row(event)
-        .or_else(|| org_row(event))
-        .or_else(|| project_row(event))
-        .or_else(|| ticket_row(event))
-        .or_else(|| comment_event_row(event))
+/// Builds an immutable audit row.
+fn row(
+    actor: Option<UserId>,
+    action: AuditAction,
+    schema: &str,
+    table: &str,
+    entity_id: Uuid,
+    occurred_at: OffsetDateTime,
+) -> AuditLog {
+    AuditLog {
+        id: AuditLogId(Uuid::now_v7()),
+        actor_user_id: actor,
+        action,
+        entity_schema: schema.to_owned(),
+        entity_table: table.to_owned(),
+        entity_id,
+        occurred_at,
+    }
+}
+
+/// [`row`] with the schema/table derived from the comment's parent entity.
+fn comment_row(
+    entity: CommentEntity,
+    actor: Option<UserId>,
+    action: AuditAction,
+    entity_id: Uuid,
+    occurred_at: OffsetDateTime,
+) -> AuditLog {
+    let (schema, table) = match entity {
+        CommentEntity::Request { .. } => ("project", "request_comments"),
+        CommentEntity::Ticket { .. } => ("ticket", "ticket_comments"),
+    };
+    row(actor, action, schema, table, entity_id, occurred_at)
 }
 
 /// `auth.users` rows.
@@ -389,37 +438,60 @@ fn comment_event_row(event: &DomainEvent) -> Option<AuditLog> {
     })
 }
 
-/// [`row`] with the schema/table derived from the comment's parent entity.
-fn comment_row(
-    entity: CommentEntity,
-    actor: Option<UserId>,
-    action: AuditAction,
-    entity_id: Uuid,
-    occurred_at: OffsetDateTime,
-) -> AuditLog {
-    let (schema, table) = match entity {
-        CommentEntity::Request { .. } => ("project", "request_comments"),
-        CommentEntity::Ticket { .. } => ("ticket", "ticket_comments"),
-    };
-    row(actor, action, schema, table, entity_id, occurred_at)
+/// Maps one event to its audit row, one helper per schema. `None` for the
+/// deliberately [`unaudited`] variants; an audited variant with no mapping is
+/// logged rather than dropped in silence.
+fn project(event: &DomainEvent) -> Option<AuditLog> {
+    if unaudited(event) {
+        return None;
+    }
+    let entry = user_row(event)
+        .or_else(|| org_row(event))
+        .or_else(|| project_row(event))
+        .or_else(|| ticket_row(event))
+        .or_else(|| comment_event_row(event));
+    if entry.is_none() {
+        tracing::error!(
+            topic = event.topic(),
+            "audited event has no projection; audit row skipped"
+        );
+    }
+    entry
 }
 
-/// Builds an immutable audit row.
-fn row(
-    actor: Option<UserId>,
-    action: AuditAction,
-    schema: &str,
-    table: &str,
-    entity_id: Uuid,
-    occurred_at: OffsetDateTime,
-) -> AuditLog {
-    AuditLog {
-        id: AuditLogId(Uuid::now_v7()),
-        actor_user_id: actor,
-        action,
-        entity_schema: schema.to_owned(),
-        entity_table: table.to_owned(),
-        entity_id,
-        occurred_at,
+impl AuditProjector {
+    #[must_use]
+    pub fn new(audit: Arc<dyn AuditRepository>, outbox: Arc<dyn OutboxRepository>) -> Self {
+        Self { audit, outbox }
+    }
+
+    /// Drains up to `batch` unprocessed outbox records into the audit log,
+    /// returning how many were settled. Audit rows dedup on the record id, so
+    /// a redelivery after a crash between append and mark is exactly-once end
+    /// to end. Events that do not project (no audit mapping) are settled too.
+    ///
+    /// # Errors
+    /// Returns a repository error if reading, appending, or marking fails; the
+    /// next drain re-claims whatever was not marked.
+    #[tracing::instrument(skip_all)]
+    pub async fn drain(&self, batch: u32) -> Result<usize> {
+        let records = self.outbox.claim_unprocessed(batch).await?;
+        let settled = records.len();
+        for record in records {
+            match serde_json::from_slice::<DomainEvent>(&record.payload) {
+                Ok(event) => {
+                    if let Some(entry) = project(&event) {
+                        self.audit.append_dedup(&entry, record.id).await?;
+                    }
+                }
+                // poison row: settle so it cannot wedge head of backlog
+                Err(e) => {
+                    tracing::error!(id = %record.id, error = %e,
+                        "undecodable outbox event; dropping");
+                }
+            }
+            self.outbox.mark_processed(record.id).await?;
+        }
+        Ok(settled)
     }
 }

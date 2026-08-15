@@ -27,6 +27,14 @@ static INCR_WITH_TTL: LazyLock<Script> = LazyLock::new(|| {
     )
 });
 
+fn rate_limit_key(bucket: &str, window: i64) -> String {
+    format!("portal:ratelimit:{bucket}:{window}")
+}
+
+fn backend<E: Display>(e: E) -> RateLimitError {
+    RateLimitError::Backend(e.to_string())
+}
+
 impl RateLimiter {
     pub async fn new(url: &str) -> Result<Self, RateLimitError> {
         let conn = connect::connect_manager(url).await.map_err(backend)?;
@@ -62,12 +70,4 @@ impl RateLimit for RateLimiter {
             .map_err(backend)?;
         Ok(count)
     }
-}
-
-fn rate_limit_key(bucket: &str, window: i64) -> String {
-    format!("portal:ratelimit:{bucket}:{window}")
-}
-
-fn backend<E: Display>(e: E) -> RateLimitError {
-    RateLimitError::Backend(e.to_string())
 }

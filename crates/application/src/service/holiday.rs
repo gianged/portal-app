@@ -20,7 +20,8 @@ impl HolidayService {
     /// Holidays within the inclusive `[from, to]` range. Readable by any active user.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not active, `NotFound` if the actor does not exist, or a repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not active, `NotFound` if the actor
+    /// does not exist, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn list(&self, actor: UserId, from: Date, to: Date) -> Result<Vec<Holiday>> {
         self.perms.require_active(actor).await?;
@@ -30,7 +31,7 @@ impl HolidayService {
     /// Adds or renames the holiday on `date`. HR only.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not HR, or a repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not HR, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, date = ?date))]
     pub async fn set(&self, actor: UserId, date: Date, name: String) -> Result<()> {
         self.perms.require_hr(actor).await?;
@@ -41,7 +42,7 @@ impl HolidayService {
     /// Removes the holiday on `date`. HR only.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not HR, or a repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not HR, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, date = ?date))]
     pub async fn remove(&self, actor: UserId, date: Date) -> Result<()> {
         self.perms.require_hr(actor).await?;

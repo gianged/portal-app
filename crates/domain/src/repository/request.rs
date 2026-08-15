@@ -7,6 +7,7 @@ use crate::{
     repository::OutboxRecord,
 };
 
+/// Work requests and their attachments, scoped to an owning project.
 #[async_trait]
 pub trait RequestRepository: Send + Sync {
     async fn find_by_id(&self, id: RequestId) -> Result<Option<Request>, RepositoryError>;
@@ -19,7 +20,6 @@ pub trait RequestRepository: Send + Sync {
         q: Option<&str>,
     ) -> Result<Vec<Request>, RepositoryError>;
 
-    /// `q` is a case-insensitive substring filter on the request title.
     async fn list_for_assignee(
         &self,
         assignee: UserId,

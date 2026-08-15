@@ -1,6 +1,7 @@
-//! Project index: an owner-group selector with the group's project cards, an incoming-invites inbox, and a create dialog.
+//! Project index: an owner-group selector with the group's project cards, an
+//! incoming-invites inbox, and a create dialog.
 
-use leptos::{prelude::*, task};
+use leptos::prelude::*;
 use leptos_router::components::A;
 use uuid::Uuid;
 
@@ -31,6 +32,7 @@ use crate::theme::{self, color, space, typography};
 use crate::util::debounce;
 use crate::util::format;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::{Invalidate, mutate, mutate_versioned};
 
 #[component]
 pub fn ProjectsIndex() -> impl IntoView {
@@ -40,13 +42,12 @@ pub fn ProjectsIndex() -> impl IntoView {
     let group = RwSignal::new(None::<GroupId>);
     let projects: Loadable<Vec<ProjectDto>> = Loadable::new();
     let invites: Loadable<Vec<ProjectInviteDto>> = Loadable::new();
-    let reload = RwSignal::new(0u32);
+    let reload = Invalidate::new();
     let create_open = RwSignal::new(false);
     let search = RwSignal::new(String::new());
     let dq = debounce::debounced(search.into(), 300);
 
-    // Auto-select the caller's own group once the directory loads, preferring
-    // a group they lead.
+    // auto-select own group once the directory loads, preferring one they lead
     Effect::new(move |_| {
         if group.get_untracked().is_some() {
             return;
@@ -85,8 +86,8 @@ pub fn ProjectsIndex() -> impl IntoView {
     let group_value =
         Signal::derive(move || group.get().map(|g| g.0.to_string()).unwrap_or_default());
     let open_create = Callback::new(move |_| create_open.set(true));
-    let created = Callback::new(move |()| reload.update(|n| *n += 1));
-    let responded = Callback::new(move |()| reload.update(|n| *n += 1));
+    let created = Callback::new(move |()| reload.bump());
+    let responded = Callback::new(move |()| reload.bump());
     let select_wrap = theme::class("width: 260px;");
     let search_wrap = theme::class("width: 220px;");
 
@@ -196,27 +197,26 @@ fn InvitesInbox(
     on_responded: Callback<()>,
 ) -> impl IntoView {
     let toast = use_context::<ToastState>().expect("ToastState context");
+    // one guard for the whole inbox; the rows disable together so a click is never silently dropped
+    let busy = RwSignal::new(false);
     let respond = move |invite: ProjectInviteId, accept: bool| {
-        task::spawn_local(async move {
-            let req = RespondInviteRequest { accept };
-            match api::respond_invite(invite, &req).await {
-                Ok(invite) => {
-                    toast.success(if invite.authz_pending {
-                        "Invite accepted; permissions are still syncing"
-                    } else if accept {
-                        "Invite accepted"
-                    } else {
-                        "Invite declined"
-                    });
-                    on_responded.run(());
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        on_responded.run(());
-                    }
-                }
-            }
-        });
+        let req = RespondInviteRequest { accept };
+        mutate_versioned(
+            busy,
+            toast,
+            async move { api::respond_invite(invite, &req).await },
+            move |inv: ProjectInviteDto| {
+                toast.success(if inv.authz_pending {
+                    "Invite accepted; permissions are still syncing"
+                } else if accept {
+                    "Invite accepted"
+                } else {
+                    "Invite declined"
+                });
+                on_responded.run(());
+            },
+            move || on_responded.run(()),
+        );
     };
 
     view! {
@@ -237,8 +237,8 @@ fn InvitesInbox(
                         <div class=row>
                             <Icon name=IconName::Folder size=14 />
                             <span class=grow>{ui::subtle(&format!("Invited by {invited_by}"))}</span>
-                            <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=accept>"Accept"</Button>
-                            <Button variant=ButtonVariant::Ghost size=ButtonSize::Sm on_click=decline>"Decline"</Button>
+                            <Button variant=ButtonVariant::Primary size=ButtonSize::Sm disabled=busy on_click=accept>"Accept"</Button>
+                            <Button variant=ButtonVariant::Ghost size=ButtonSize::Sm disabled=busy on_click=decline>"Decline"</Button>
                         </div>
                     }
                 }).collect_view();
@@ -266,9 +266,6 @@ fn CreateProjectDialog(
     let cancel = Callback::new(move |_| open.set(false));
 
     let submit = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
         let Some(gid) = owner_group.get_untracked() else {
             toast.error("Select an owner group first.");
             return;
@@ -289,29 +286,27 @@ fn CreateProjectDialog(
         if !ok {
             return;
         }
-        submitting.set(true);
         let req = CreateProjectRequest {
             owner_group_id: gid,
             name: n,
             description: d,
         };
-        task::spawn_local(async move {
-            match api::create(&req).await {
-                Ok(created) => {
-                    if created.authz_pending {
-                        toast.success("Project created; permissions are still syncing");
-                    } else {
-                        toast.success("Project created");
-                    }
-                    name.set(String::new());
-                    description.set(String::new());
-                    open.set(false);
-                    on_created.run(());
+        mutate(
+            submitting,
+            toast,
+            async move { api::create(&req).await },
+            move |created: ProjectDto| {
+                if created.authz_pending {
+                    toast.success("Project created; permissions are still syncing");
+                } else {
+                    toast.success("Project created");
                 }
-                Err(e) => toast.error_from(&e),
-            }
-            submitting.set(false);
-        });
+                name.set(String::new());
+                description.set(String::new());
+                open.set(false);
+                on_created.run(());
+            },
+        );
     });
 
     view! {

@@ -68,17 +68,15 @@ pub fn LandingPage() -> impl IntoView {
     }
 }
 
-#[component]
-pub fn DashboardPage() -> impl IntoView {
-    title::set_page_title("Home");
-    view! { <DashboardContent /> }
+fn first_name(full: &str) -> String {
+    full.split_whitespace().next().unwrap_or(full).to_owned()
 }
 
 #[component]
 fn DashboardContent() -> impl IntoView {
     let auth = use_context::<AuthState>().expect("AuthState context");
 
-    // Each loadable starts None and is filled by a one-shot fetch; RequireAuth guarantees auth.user is present.
+    // `RequireAuth` guarantees `auth.user` is present here
     let requests: Loadable<Vec<RequestDto>> = Loadable::new();
     let tickets: Loadable<Vec<TicketDto>> = Loadable::new();
     let channels: Loadable<Vec<ChannelSummaryDto>> = Loadable::new();
@@ -118,11 +116,14 @@ fn DashboardContent() -> impl IntoView {
     }
 }
 
-fn first_name(full: &str) -> String {
-    full.split_whitespace().next().unwrap_or(full).to_owned()
+#[component]
+pub fn DashboardPage() -> impl IntoView {
+    title::set_page_title("Home");
+    view! { <DashboardContent /> }
 }
 
-/// File access is via request attachments; there is no standalone file browser (backend is download-by-key only).
+/// File access is via request attachments; there is no standalone file
+/// browser (backend is download-by-key only).
 #[component]
 pub fn FilesPage() -> impl IntoView {
     title::set_page_title("Files");
@@ -136,7 +137,8 @@ pub fn FilesPage() -> impl IntoView {
     }
 }
 
-/// Access control is resolved server-side via OpenFGA; there is no permission-editing surface in the UI.
+/// Access control is resolved server-side via OpenFGA; there is no
+/// permission-editing surface in the UI.
 #[component]
 pub fn PermissionsPage() -> impl IntoView {
     title::set_page_title("Permissions");

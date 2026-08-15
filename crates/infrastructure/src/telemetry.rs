@@ -118,6 +118,37 @@ pub fn install_panic_hook() {
     }));
 }
 
+/// Builds the OTLP/HTTP span exporter, a batched tracer provider, and the
+/// `tracing-opentelemetry` bridge layer. Returns `None` (logging unaffected) if
+/// the exporter cannot be constructed.
+fn build_otlp_layer(endpoint: &str, service_name: &str) -> Option<(BoxedLayer, SdkTracerProvider)> {
+    let exporter = match SpanExporter::builder()
+        .with_http()
+        .with_endpoint(endpoint)
+        .with_timeout(OTLP_TIMEOUT)
+        .build()
+    {
+        Ok(exporter) => exporter,
+        Err(error) => {
+            // Telemetry not up yet, so stderr rather than tracing.
+            eprintln!("OTLP exporter init failed ({error}); span export disabled");
+            return None;
+        }
+    };
+    let resource = Resource::builder()
+        .with_service_name(service_name.to_owned())
+        .build();
+    let provider = SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_resource(resource)
+        .build();
+    global::set_tracer_provider(provider.clone());
+    let layer = tracing_opentelemetry::layer()
+        .with_tracer(provider.tracer("portal"))
+        .boxed();
+    Some((layer, provider))
+}
+
 /// Initialises the global subscriber from `cfg`: the [`LogFormat`] stdout layer,
 /// the JSON file layer, and an optional OTLP layer, all behind the `RUST_LOG`
 /// `EnvFilter`. Also installs the W3C trace-context propagator so a request's
@@ -169,8 +200,7 @@ pub fn init(cfg: &TelemetryConfig) -> TelemetryGuard {
         Some(provider)
     });
 
-    // Set the global propagator regardless of export: a no-op without an active
-    // OTLP span, but lets `current_traceparent` work the moment export is on.
+    // propagator set regardless of export: lets `current_traceparent` work the moment it is on
     global::set_text_map_propagator(TraceContextPropagator::new());
 
     tracing_subscriber::registry()
@@ -188,37 +218,6 @@ pub fn init(cfg: &TelemetryConfig) -> TelemetryGuard {
         _file_writer: file_guard,
         provider,
     }
-}
-
-/// Builds the OTLP/HTTP span exporter, a batched tracer provider, and the
-/// `tracing-opentelemetry` bridge layer. Returns `None` (logging unaffected) if
-/// the exporter cannot be constructed.
-fn build_otlp_layer(endpoint: &str, service_name: &str) -> Option<(BoxedLayer, SdkTracerProvider)> {
-    let exporter = match SpanExporter::builder()
-        .with_http()
-        .with_endpoint(endpoint)
-        .with_timeout(OTLP_TIMEOUT)
-        .build()
-    {
-        Ok(exporter) => exporter,
-        Err(error) => {
-            // Telemetry not up yet, so stderr rather than tracing.
-            eprintln!("OTLP exporter init failed ({error}); span export disabled");
-            return None;
-        }
-    };
-    let resource = Resource::builder()
-        .with_service_name(service_name.to_owned())
-        .build();
-    let provider = SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
-        .with_resource(resource)
-        .build();
-    global::set_tracer_provider(provider.clone());
-    let layer = tracing_opentelemetry::layer()
-        .with_tracer(provider.tracer("portal"))
-        .boxed();
-    Some((layer, provider))
 }
 
 /// Captures the current span's trace context as a W3C `traceparent`, or `None`

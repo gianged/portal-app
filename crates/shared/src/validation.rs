@@ -1,3 +1,10 @@
+//! Client-side pre-checks mirroring the server's rules, so the browser can
+//! reject bad input without a round trip.
+//!
+//! Every `validate_*` returns `Err` on the FIRST failure it finds, not a
+//! collected list. The server re-validates independently: these functions are a
+//! UX affordance, never the enforcement point.
+
 pub mod announcement;
 pub mod chat;
 pub mod comment;

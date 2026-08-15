@@ -1,3 +1,10 @@
+//! Thin `fetch` wrapper shared by every feature's `api.rs`.
+//!
+//! Paths are relative to `/api` ([`api_url`]); every verb returns
+//! [`FrontendError`], and a 401 fires the [`on_unauthorized`] hook before the
+//! error reaches the caller, so an expired session redirects once rather than
+//! per call site.
+
 use std::sync::OnceLock;
 
 use gloo::net::http::{Request, Response};
@@ -15,11 +22,58 @@ pub fn on_unauthorized(hook: impl Fn() + Send + Sync + 'static) {
     let _ = UNAUTHORIZED_HOOK.set(Box::new(hook));
 }
 
+/// Prefixes a route path with the API root; Trunk proxies `/api` to the server.
 #[must_use]
 pub fn api_url(path: &str) -> String {
     format!("/api{path}")
 }
 
+/// Build a structured [`FrontendError::Http`] from a non-2xx response; a non-JSON
+/// body falls back to `Unknown` with the raw text as the message. A 401 also
+/// fires the [`on_unauthorized`] hook, clearing the session and redirecting to
+/// `/login`.
+async fn http_error(resp: Response) -> FrontendError {
+    let status = resp.status();
+    if status == 401
+        && let Some(hook) = UNAUTHORIZED_HOOK.get()
+    {
+        hook();
+    }
+    let request_id = resp.headers().get("x-request-id");
+    let body = resp.text().await.unwrap_or_default();
+    let (code, message) = match serde_json::from_str::<ApiError>(&body) {
+        Ok(err) => (err.code, err.message),
+        Err(_) => (ErrorCode::Unknown, body),
+    };
+    FrontendError::Http {
+        status,
+        code,
+        message,
+        request_id,
+    }
+}
+
+async fn handle_json<T>(resp: Response) -> Result<T, FrontendError>
+where
+    T: DeserializeOwned,
+{
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        return Err(http_error(resp).await);
+    }
+    let parsed = resp.json::<T>().await?;
+    Ok(parsed)
+}
+
+async fn handle_empty(resp: Response) -> Result<(), FrontendError> {
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        return Err(http_error(resp).await);
+    }
+    Ok(())
+}
+
+/// `POST` a JSON body and decode the JSON response (the create path).
 pub async fn post_json<B, T>(path: &str, body: &B) -> Result<T, FrontendError>
 where
     B: Serialize,
@@ -29,6 +83,7 @@ where
     handle_json(resp).await
 }
 
+/// `GET` and decode the JSON response; build the query string with [`query`].
 pub async fn get_json<T>(path: &str) -> Result<T, FrontendError>
 where
     T: DeserializeOwned,
@@ -37,6 +92,7 @@ where
     handle_json(resp).await
 }
 
+/// `PATCH` a partial JSON body and decode the updated resource.
 pub async fn patch_json<B, T>(path: &str, body: &B) -> Result<T, FrontendError>
 where
     B: Serialize,
@@ -111,49 +167,4 @@ pub fn query(pairs: &[(&str, &str)]) -> String {
         .collect::<Vec<_>>()
         .join("&");
     format!("?{joined}")
-}
-
-async fn handle_json<T>(resp: Response) -> Result<T, FrontendError>
-where
-    T: DeserializeOwned,
-{
-    let status = resp.status();
-    if !(200..300).contains(&status) {
-        return Err(http_error(resp).await);
-    }
-    let parsed = resp.json::<T>().await?;
-    Ok(parsed)
-}
-
-async fn handle_empty(resp: Response) -> Result<(), FrontendError> {
-    let status = resp.status();
-    if !(200..300).contains(&status) {
-        return Err(http_error(resp).await);
-    }
-    Ok(())
-}
-
-/// Build a structured [`FrontendError::Http`] from a non-2xx response; a non-JSON
-/// body falls back to `Unknown` with the raw text as the message. A 401 also
-/// fires the [`on_unauthorized`] hook, clearing the session and redirecting to
-/// `/login`.
-async fn http_error(resp: Response) -> FrontendError {
-    let status = resp.status();
-    if status == 401
-        && let Some(hook) = UNAUTHORIZED_HOOK.get()
-    {
-        hook();
-    }
-    let request_id = resp.headers().get("x-request-id");
-    let body = resp.text().await.unwrap_or_default();
-    let (code, message) = match serde_json::from_str::<ApiError>(&body) {
-        Ok(err) => (err.code, err.message),
-        Err(_) => (ErrorCode::Unknown, body),
-    };
-    FrontendError::Http {
-        status,
-        code,
-        message,
-        request_id,
-    }
 }

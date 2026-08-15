@@ -40,7 +40,6 @@ use application::{DomainEvent, commands::chat::PostMessageCommand};
 use domain::{
     ids::{ChannelId, MessageId, UserId},
     model::Message as ChatMessage,
-    ports::file_storage::FileStorage,
 };
 use shared::{
     dto::{
@@ -68,20 +67,6 @@ const DOWNLOAD_URL_TTL: Duration = Duration::from_hours(1);
 
 type ByteStream = Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>;
 
-pub fn router() -> Router<AppState> {
-    Router::new().route("/chat/ws", routing::get(ws))
-}
-
-async fn ws(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    session: Option<Extension<SessionAuth>>,
-    upgrade: WebSocketUpgrade,
-) -> Response {
-    let session = session.map(|Extension(s)| s);
-    upgrade.on_upgrade(move |socket| connection(socket, state, auth.user_id, session))
-}
-
 /// True when the session token behind this connection has been revoked (logout
 /// denylist or a token-version bump). Backend blips read as "still valid":
 /// revocation lives in the same Redis a logout writes to, so there is nothing
@@ -101,76 +86,82 @@ async fn session_revoked(state: &AppState, uid: UserId, session: SessionAuth) ->
     }
 }
 
-async fn connection(socket: WebSocket, state: AppState, uid: UserId, session: Option<SessionAuth>) {
-    let (mut sink, mut stream) = socket.split();
-
-    // Presence/typing/read-marker signals are ephemeral best-effort: a redis or cache
-    // hiccup must not tear down the socket, so the `let _ =` publish/cache failures
-    // throughout this task are intentionally ignored.
-    let _ = state.presence.set_online(uid, PRESENCE_TTL).await;
-    let _ = state
-        .realtime
-        .publish_signal(&WsSignal::Presence {
-            user_id: uid,
-            online: true,
-        })
-        .await;
-
-    let mut subscribed: HashSet<ChannelId> = HashSet::new();
-
-    let mut events = open_streams(&state).await;
-
-    let mut heartbeat = time::interval(HEARTBEAT);
-
-    loop {
-        tokio::select! {
-            incoming = stream.next() => match incoming {
-                Some(Ok(Message::Text(text))) => {
-                    if !on_client_frame(&state, uid, text.as_str(), &mut subscribed, &mut sink)
-                        .await
-                    {
-                        break;
-                    }
-                }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(_)) => {} // ignore binary / ping / pong control frames
-            },
-            Some(bytes) = events.next() => {
-                if !on_event(&state, uid, &bytes, &mut subscribed, &mut sink).await {
-                    break;
-                }
-            }
-            _ = heartbeat.tick() => {
-                let _ = state.presence.set_online(uid, PRESENCE_TTL).await;
-                // Logout / token-version bumps must reach live sockets, not
-                // just the next HTTP request.
-                if let Some(session) = session
-                    && session_revoked(&state, uid, session).await
-                {
-                    break;
-                }
-            }
-            // Process shutdown: close so axum's graceful drain completes.
-            () = crate::shutdown_started() => break,
-        }
-    }
-
-    let _ = state
-        .realtime
-        .publish_signal(&WsSignal::Presence {
-            user_id: uid,
-            online: false,
-        })
-        .await;
-}
-
 async fn open_streams(state: &AppState) -> SelectAll<ByteStream> {
     let chat = state.realtime.subscribe("portal.chat").await;
     let ephemeral = state.realtime.subscribe(WS_TOPIC).await;
-    // Revocation planes: deactivation closes the socket, membership changes re-validate subscriptions (see `on_domain_event`).
+    // revocation planes: deactivation closes the socket, membership change re-validates subs
     let user = state.realtime.subscribe("portal.user").await;
     let group = state.realtime.subscribe("portal.group").await;
     stream::select_all(vec![chat, ephemeral, user, group])
+}
+
+/// Re-checks every current subscription, dropping the ones the user can no
+/// longer view. Errors drop the subscription too (fail-closed); the client
+/// can re-subscribe once the backend recovers.
+async fn revalidate_subscriptions(
+    state: &AppState,
+    uid: UserId,
+    subscribed: &mut HashSet<ChannelId>,
+) {
+    let current: Vec<ChannelId> = subscribed.iter().copied().collect();
+    for cid in current {
+        if state.chat.ensure_can_view(uid, cid).await.is_err() {
+            subscribed.remove(&cid);
+        }
+    }
+}
+
+async fn build_message_dto(
+    state: &AppState,
+    viewer: UserId,
+    message: &ChatMessage,
+) -> Result<MessageDto, AppError> {
+    // Cached: every subscribed connection projects the same sender/mentions.
+    let sender = state
+        .summary_cache
+        .user_summary(&state.user, &state.group, message.sender_user_id)
+        .await?;
+    let mut mentions = Vec::with_capacity(message.mentions.len());
+    for mention in &message.mentions {
+        mentions.push(
+            state
+                .summary_cache
+                .user_summary(&state.user, &state.group, *mention)
+                .await?,
+        );
+    }
+    // Live frames carry presigned attachment DTOs (per recipient); deleted messages render none.
+    let attachments = if message.is_deleted() || message.attachment_keys.is_empty() {
+        Vec::new()
+    } else {
+        let metadata = state
+            .chat
+            .attachments_by_keys(&message.attachment_keys)
+            .await?;
+        let mut out = Vec::with_capacity(metadata.len());
+        for a in &metadata {
+            let download_url = state
+                .storage
+                .presign_get(&a.storage_key, DOWNLOAD_URL_TTL, viewer)
+                .await
+                .map_err(|e| AppError::Domain(application::Error::Storage(e)))?;
+            out.push(dto::chat_attachment_dto(a, download_url));
+        }
+        out
+    };
+    Ok(dto::message_dto(message, sender, mentions, attachments))
+}
+
+/// Serializes and sends a frame. Returns `false` if the socket is gone.
+async fn send(sink: &mut SplitSink<WebSocket, Message>, frame: &ServerFrame) -> bool {
+    match serde_json::to_string(frame) {
+        Ok(json) => sink
+            .send(Message::Text(Utf8Bytes::from(json)))
+            .await
+            .is_ok(),
+        // ServerFrame is always serializable; treat an encoding error as non-fatal.
+        Err(_) => true,
+    }
 }
 
 /// Handles one client frame. Returns `false` when the connection should close.
@@ -198,8 +189,7 @@ async fn on_client_frame(
     match frame {
         ClientFrame::Subscribe { channel_id } => {
             let cid = ChannelId(channel_id.0);
-            // Authoritative check on every subscribe; fail-closed on backend
-            // errors (the client may simply retry).
+            // authoritative per subscribe; fail-closed on backend errors, client retries
             match state.chat.ensure_can_view(uid, cid).await {
                 Ok(()) => {
                     subscribed.insert(cid);
@@ -251,8 +241,7 @@ async fn on_client_frame(
                 )
                 .await;
             }
-            // Per-user WS rate gate before the expensive enqueue (the HTTP per-user
-            // limiter never sees WS frames).
+            // HTTP per-user limiter never sees WS frames; gate before the expensive enqueue
             if !rate_limit::within_chat_rate(state, uid).await {
                 return send(
                     sink,
@@ -311,40 +300,6 @@ async fn on_client_frame(
     }
 }
 
-/// Routes a pub/sub payload: try a durable domain event, then an ephemeral
-/// signal. Returns `false` when the connection should close.
-async fn on_event(
-    state: &AppState,
-    uid: UserId,
-    bytes: &[u8],
-    subscribed: &mut HashSet<ChannelId>,
-    sink: &mut SplitSink<WebSocket, Message>,
-) -> bool {
-    if let Ok(event) = serde_json::from_slice::<DomainEvent>(bytes) {
-        return on_domain_event(state, uid, &event, subscribed, sink).await;
-    }
-    if let Ok(signal) = serde_json::from_slice::<WsSignal>(bytes) {
-        return on_signal(uid, &signal, subscribed, sink).await;
-    }
-    true // unknown payload (another topic's shape); ignore
-}
-
-/// Re-checks every current subscription, dropping the ones the user can no
-/// longer view. Errors drop the subscription too (fail-closed); the client
-/// can re-subscribe once the backend recovers.
-async fn revalidate_subscriptions(
-    state: &AppState,
-    uid: UserId,
-    subscribed: &mut HashSet<ChannelId>,
-) {
-    let current: Vec<ChannelId> = subscribed.iter().copied().collect();
-    for cid in current {
-        if state.chat.ensure_can_view(uid, cid).await.is_err() {
-            subscribed.remove(&cid);
-        }
-    }
-}
-
 async fn on_domain_event(
     state: &AppState,
     uid: UserId,
@@ -355,8 +310,11 @@ async fn on_domain_event(
     match event {
         // Own deactivation closes the socket (with the token-version bump, cuts the user off immediately).
         DomainEvent::UserDeactivated { user_id, .. } if *user_id == uid => false,
-        // Lost membership / deleted group: drop subscriptions that no longer pass the view check.
-        DomainEvent::MembershipDeactivated { user_id, .. } if *user_id == uid => {
+        // lost membership / demotion / deleted group: drop subs failing the view check
+        DomainEvent::MembershipDeactivated { user_id, .. }
+        | DomainEvent::MembershipRoleChanged { user_id, .. }
+            if *user_id == uid =>
+        {
             revalidate_subscriptions(state, uid, subscribed).await;
             true
         }
@@ -409,9 +367,57 @@ async fn on_domain_event(
             )
             .await
         }
-        // Other events (announcements, user/group/project/request/ticket) are not
-        // chat frames; announcements reach users via REST + notifications.
-        _ => true,
+        // no chat frame, no access revocation; listed not wildcarded so new variants must decide
+        DomainEvent::UserCreated { .. }
+        | DomainEvent::UserActivated { .. }
+        | DomainEvent::UserDeactivated { .. }
+        | DomainEvent::UserReactivated { .. }
+        | DomainEvent::UserProfileUpdated { .. }
+        | DomainEvent::UserPasswordChanged { .. }
+        | DomainEvent::UserPasswordReset { .. }
+        | DomainEvent::GroupCreated { .. }
+        | DomainEvent::GroupMetadataUpdated { .. }
+        | DomainEvent::MembershipAdded { .. }
+        | DomainEvent::MembershipRoleChanged { .. }
+        | DomainEvent::MembershipDeactivated { .. }
+        | DomainEvent::LeadershipTransferred { .. }
+        | DomainEvent::ProjectCreated { .. }
+        | DomainEvent::ProjectMetadataUpdated { .. }
+        | DomainEvent::ProjectStatusChanged { .. }
+        | DomainEvent::ProjectInviteSent { .. }
+        | DomainEvent::ProjectInviteResponded { .. }
+        | DomainEvent::ProjectCollaboratorRemoved { .. }
+        | DomainEvent::RequestCreated { .. }
+        | DomainEvent::RequestMetadataUpdated { .. }
+        | DomainEvent::RequestAssigned { .. }
+        | DomainEvent::RequestStatusChanged { .. }
+        | DomainEvent::RequestProgressUpdated { .. }
+        | DomainEvent::TicketRaised { .. }
+        | DomainEvent::TicketTriaged { .. }
+        | DomainEvent::TicketAssigned { .. }
+        | DomainEvent::TicketStatusChanged { .. }
+        | DomainEvent::TicketAutoClosed { .. }
+        | DomainEvent::CommentAdded { .. }
+        | DomainEvent::CommentEdited { .. }
+        | DomainEvent::CommentDeleted { .. }
+        | DomainEvent::AnnouncementPosted { .. }
+        | DomainEvent::AnnouncementEdited { .. }
+        | DomainEvent::AnnouncementDeleted { .. }
+        | DomainEvent::AttendancePolicyUpdated { .. }
+        | DomainEvent::DailyReportSubmitted { .. }
+        | DomainEvent::DailyReportReviewed { .. }
+        | DomainEvent::LeaveBalanceAdjusted { .. }
+        | DomainEvent::LeaveBalanceExpiring { .. }
+        | DomainEvent::DayOffRequested { .. }
+        | DomainEvent::DayOffDecided { .. }
+        | DomainEvent::DayOffCancelled { .. }
+        | DomainEvent::OvertimeRequested { .. }
+        | DomainEvent::OvertimeDecided { .. }
+        | DomainEvent::OvertimeCancelled { .. }
+        | DomainEvent::FlexRequested { .. }
+        | DomainEvent::FlexDecided { .. }
+        | DomainEvent::FlexCancelled { .. }
+        | DomainEvent::FlexMonthUnreconciled { .. } => true,
     }
 }
 
@@ -472,55 +478,94 @@ async fn on_signal(
     }
 }
 
-async fn build_message_dto(
+/// Routes a pub/sub payload: try a durable domain event, then an ephemeral
+/// signal. Returns `false` when the connection should close.
+async fn on_event(
     state: &AppState,
-    viewer: UserId,
-    message: &ChatMessage,
-) -> Result<MessageDto, AppError> {
-    // Cached: every subscribed connection projects the same sender/mentions.
-    let sender = state
-        .summary_cache
-        .user_summary(&state.user, &state.group, message.sender_user_id)
-        .await?;
-    let mut mentions = Vec::with_capacity(message.mentions.len());
-    for mention in &message.mentions {
-        mentions.push(
-            state
-                .summary_cache
-                .user_summary(&state.user, &state.group, *mention)
-                .await?,
-        );
+    uid: UserId,
+    bytes: &[u8],
+    subscribed: &mut HashSet<ChannelId>,
+    sink: &mut SplitSink<WebSocket, Message>,
+) -> bool {
+    if let Ok(event) = serde_json::from_slice::<DomainEvent>(bytes) {
+        return on_domain_event(state, uid, &event, subscribed, sink).await;
     }
-    // Live frames carry presigned attachment DTOs (per recipient); deleted messages render none.
-    let attachments = if message.is_deleted() || message.attachment_keys.is_empty() {
-        Vec::new()
-    } else {
-        let metadata = state
-            .chat
-            .attachments_by_keys(&message.attachment_keys)
-            .await?;
-        let mut out = Vec::with_capacity(metadata.len());
-        for a in &metadata {
-            let download_url = state
-                .storage
-                .presign_get(&a.storage_key, DOWNLOAD_URL_TTL, viewer)
-                .await
-                .map_err(|e| AppError::Domain(application::Error::Storage(e)))?;
-            out.push(dto::chat_attachment_dto(a, download_url));
-        }
-        out
-    };
-    Ok(dto::message_dto(message, sender, mentions, attachments))
+    if let Ok(signal) = serde_json::from_slice::<WsSignal>(bytes) {
+        return on_signal(uid, &signal, subscribed, sink).await;
+    }
+    true // unknown payload (another topic's shape); ignore
 }
 
-/// Serializes and sends a frame. Returns `false` if the socket is gone.
-async fn send(sink: &mut SplitSink<WebSocket, Message>, frame: &ServerFrame) -> bool {
-    match serde_json::to_string(frame) {
-        Ok(json) => sink
-            .send(Message::Text(Utf8Bytes::from(json)))
-            .await
-            .is_ok(),
-        // ServerFrame is always serializable; treat an encoding error as non-fatal.
-        Err(_) => true,
+async fn connection(socket: WebSocket, state: AppState, uid: UserId, session: Option<SessionAuth>) {
+    let (mut sink, mut stream) = socket.split();
+
+    // ephemeral signals best-effort: a redis hiccup must not tear the socket down, hence `let _ =`
+    let _ = state.presence.set_online(uid, PRESENCE_TTL).await;
+    let _ = state
+        .realtime
+        .publish_signal(&WsSignal::Presence {
+            user_id: uid,
+            online: true,
+        })
+        .await;
+
+    let mut subscribed: HashSet<ChannelId> = HashSet::new();
+
+    let mut events = open_streams(&state).await;
+
+    let mut heartbeat = time::interval(HEARTBEAT);
+
+    loop {
+        tokio::select! {
+            incoming = stream.next() => match incoming {
+                Some(Ok(Message::Text(text))) => {
+                    if !on_client_frame(&state, uid, text.as_str(), &mut subscribed, &mut sink)
+                        .await
+                    {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(_)) => {} // ignore binary / ping / pong control frames
+            },
+            Some(bytes) = events.next() => {
+                if !on_event(&state, uid, &bytes, &mut subscribed, &mut sink).await {
+                    break;
+                }
+            }
+            _ = heartbeat.tick() => {
+                let _ = state.presence.set_online(uid, PRESENCE_TTL).await;
+                // logout / version bump must reach live sockets, not just the next HTTP request
+                if let Some(session) = session
+                    && session_revoked(&state, uid, session).await
+                {
+                    break;
+                }
+            }
+            // Process shutdown: close so axum's graceful drain completes.
+            () = crate::shutdown_started() => break,
+        }
     }
+
+    let _ = state
+        .realtime
+        .publish_signal(&WsSignal::Presence {
+            user_id: uid,
+            online: false,
+        })
+        .await;
+}
+
+async fn ws(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    session: Option<Extension<SessionAuth>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let session = session.map(|Extension(s)| s);
+    upgrade.on_upgrade(move |socket| connection(socket, state, auth.user_id, session))
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new().route("/chat/ws", routing::get(ws))
 }

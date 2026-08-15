@@ -44,8 +44,7 @@ async fn login(
     jar: CookieJar,
     AppJson(body): AppJson<LoginRequest>,
 ) -> Result<(CookieJar, Json<LoginResponse>), AppError> {
-    // Brute-force gate per (IP, account): the per-IP middleware plane is
-    // NAT-wide and loose, so the tight ceiling lives here where the email is known.
+    // tight per-(IP, account) ceiling here: the per-IP middleware plane is NAT-wide and loose
     let ip = rate_limit::bucket_ip(
         client_ip.map(|Extension(c)| c),
         peer.map(|Extension(ConnectInfo(p))| p),
@@ -82,8 +81,7 @@ async fn logout(
     State(state): State<AppState>,
     jar: CookieJar,
 ) -> Result<(CookieJar, StatusCode), AppError> {
-    // Denylist the presented token for its remaining lifetime so clearing the
-    // cookie ends the session server-side; a Redis failure is a real error.
+    // denylist for the remaining lifetime: clearing the cookie alone leaves the session live
     if let Some(token) = jar.get(SESSION_COOKIE).map(Cookie::value)
         && let Ok(verified) = state.token.verify(token)
     {

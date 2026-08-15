@@ -20,6 +20,11 @@ use crate::{
 /// accumulation error in summed segment hours.
 const RECONCILE_TOLERANCE_HOURS: f64 = 1e-6;
 
+/// Calendar `(year, month)` of a date, with `month` as 1..=12.
+fn year_month(date: Date) -> (i32, u8) {
+    (date.year(), u8::from(date.month()))
+}
+
 /// Flexible hours: staff file a per-day custom schedule, a leader approves, and
 /// the month is expected to net to the standard total. Per-day shape and the
 /// monthly cap are read from the cached attendance policy.
@@ -52,8 +57,7 @@ impl FlexHoursService {
     /// # Errors
     /// Returns `Forbidden` if the actor is not active, `Validation` if the day's
     /// shape is invalid, `Conflict` if the monthly cap is reached or a request
-    /// already exists for the date, or a repository / event error if a backend is
-    /// unavailable.
+    /// already exists for the date, or a repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn request(&self, actor: UserId, cmd: RequestFlexCommand) -> Result<FlexHours> {
         self.perms.require_active(actor).await?;
@@ -115,6 +119,13 @@ impl FlexHoursService {
             })
             .await;
         Ok(flex)
+    }
+
+    async fn load(&self, id: FlexHoursId) -> Result<FlexHours> {
+        self.flex
+            .find_by_id(id)
+            .await?
+            .ok_or(Error::NotFound("flex_hours"))
     }
 
     /// Leader's decision on a pending request. Approving re-checks the monthly cap.
@@ -211,7 +222,7 @@ impl FlexHoursService {
     /// month is reconciled. Caller owns authorization.
     ///
     /// # Errors
-    /// Returns a repository error if a backend is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all, fields(user = ?user, year, month))]
     pub async fn month_delta(&self, user: UserId, year: i32, month: u8) -> Result<f64> {
         let hours = self.flex.approved_hours_in_month(user, year, month).await?;
@@ -224,7 +235,7 @@ impl FlexHoursService {
     /// month do not net to the expected total. Driven by the month-end worker sweep.
     ///
     /// # Errors
-    /// Returns a repository / event error if a backend is unavailable.
+    /// Returns a repository / event error.
     #[tracing::instrument(skip_all, fields(year, month))]
     pub async fn emit_unreconciled(&self, year: i32, month: u8) -> Result<()> {
         let users = self
@@ -255,16 +266,4 @@ impl FlexHoursService {
         }
         Ok(())
     }
-
-    async fn load(&self, id: FlexHoursId) -> Result<FlexHours> {
-        self.flex
-            .find_by_id(id)
-            .await?
-            .ok_or(Error::NotFound("flex_hours"))
-    }
-}
-
-/// Calendar `(year, month)` of a date, with `month` as 1..=12.
-fn year_month(date: Date) -> (i32, u8) {
-    (date.year(), u8::from(date.month()))
 }

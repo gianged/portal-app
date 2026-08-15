@@ -13,6 +13,14 @@ pub struct PresenceStore {
     conn: ConnectionManager,
 }
 
+fn presence_key(user: UserId) -> String {
+    format!("portal:presence:user:{}", user.0)
+}
+
+fn backend<E: Display>(e: E) -> PresenceError {
+    PresenceError::Backend(e.to_string())
+}
+
 impl PresenceStore {
     pub async fn new(url: &str) -> Result<Self, PresenceError> {
         let conn = connect::connect_manager(url).await.map_err(backend)?;
@@ -39,12 +47,4 @@ impl Presence for PresenceStore {
         let mut conn = self.conn.clone();
         conn.exists::<_, bool>(key).await.map_err(backend)
     }
-}
-
-fn presence_key(user: UserId) -> String {
-    format!("portal:presence:user:{}", user.0)
-}
-
-fn backend<E: Display>(e: E) -> PresenceError {
-    PresenceError::Backend(e.to_string())
 }

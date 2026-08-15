@@ -51,12 +51,10 @@ pub fn App() -> impl IntoView {
 
     let theme = ThemeState::new();
     provide_context(theme);
-    // Reflect the theme onto `<html data-theme>` + localStorage; runs on first
-    // paint (seeding the stored/OS preference) and on every toggle.
+    // first paint seeds stored/OS preference; every toggle re-reflects it
     Effect::new(move |_| state::theme::apply_theme(theme.theme.get()));
 
-    // The chat socket is created up front but only dials once the session is
-    // authenticated, so a logged-out client never reconnect-loops a 401 upgrade.
+    // dials only once authenticated; logged-out client must not loop on a 401 upgrade
     let ws = WsClient::new();
     provide_context(ws);
     // Socket-level failures (rate limit, rejected send) arrive as frames.
@@ -73,8 +71,7 @@ pub fn App() -> impl IntoView {
         }
     });
 
-    // Resolve the session once on load, then mark auth as resolved so route
-    // guards can act without a flash-redirect on refresh.
+    // `auth.loaded` gates route guards; no flash-redirect on refresh
     task::spawn_local(async move {
         if let Ok(user) = auth::api::me().await {
             auth.set_user(user);
@@ -91,8 +88,7 @@ pub fn App() -> impl IntoView {
             <Routes fallback=NotFound>
                 <Route path=path!("/") view=LandingPage />
                 <Route path=path!("/login") view=LoginPage />
-                // Pathless layout: the shell mounts once and pages swap inside
-                // its outlet, so sidebar scroll survives navigation.
+                // pathless: shell mounts once, so sidebar scroll survives navigation
                 <ParentRoute path=path!("") view=AuthedLayout>
                     <Route path=path!("/dashboard") view=DashboardPage />
                     <Route path=path!("/inbox") view=InboxPage />

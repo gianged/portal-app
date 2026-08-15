@@ -257,9 +257,7 @@ impl AuthzClient for OpenFgaAuthzClient {
             .await
         {
             Ok(_) => {}
-            // A reconcile re-run: part of the batch is already applied and the
-            // transactional write rejects it. Replay per tuple through the
-            // lenient single path so repairs converge instead of wedging.
+            // reconcile re-run: replay per tuple through the lenient path so repairs converge
             Err(AuthzError::Backend(msg))
                 if msg.contains("already exists") || msg.contains("does not exist") =>
             {

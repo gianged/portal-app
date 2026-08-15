@@ -17,7 +17,6 @@ use application::commands::request::AddAttachmentCommand;
 use domain::{
     ids::{CommentId, ProjectId, RequestId, UserId},
     model::{CommentEntity, Request},
-    ports::file_storage::FileStorage,
 };
 use shared::dto::{
     comment::{CommentDto, CreateCommentRequest, UpdateCommentRequest},
@@ -45,32 +44,6 @@ const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 
 /// Lifetime of a presigned attachment download URL handed to clients.
 const DOWNLOAD_URL_TTL: Duration = Duration::from_hours(1);
-
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/requests", routing::post(create).get(list))
-        .route("/requests/{id}", routing::get(detail).patch(update))
-        .route("/requests/{id}/submit", routing::post(submit))
-        .route("/requests/{id}/assign", routing::post(assign))
-        .route("/requests/{id}/start", routing::post(start))
-        .route("/requests/{id}/review", routing::post(review))
-        .route("/requests/{id}/approve", routing::post(approve))
-        .route("/requests/{id}/reject", routing::post(reject))
-        .route("/requests/{id}/cancel", routing::post(cancel))
-        .route("/requests/{id}/progress", routing::post(set_progress))
-        .route(
-            "/requests/{id}/attachments",
-            routing::post(add_attachment).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
-        )
-        .route(
-            "/requests/{id}/comments",
-            routing::get(list_comments).post(add_comment),
-        )
-        .route(
-            "/requests/{id}/comments/{comment_id}",
-            routing::patch(edit_comment).delete(delete_comment),
-        )
-}
 
 fn entity(id: wire::RequestId) -> CommentEntity {
     CommentEntity::Request {
@@ -138,6 +111,34 @@ struct ListQuery {
     status: Option<RequestStatus>,
     /// Substring search on the request title.
     q: Option<String>,
+}
+
+/// Resolves one request's creator + assignee summaries.
+async fn single(state: &AppState, request: &Request) -> Result<RequestDto, AppError> {
+    let creator = resolve::user_summary(&state.user, &state.group, request.creator_user_id).await?;
+    let assignee =
+        resolve::opt_user_summary(&state.user, &state.group, request.assignee_user_id).await?;
+    Ok(dto::request_dto(request, creator, assignee))
+}
+
+/// Resolves a batch of requests, deduplicating user lookups.
+async fn many(state: &AppState, requests: Vec<Request>) -> Result<Vec<RequestDto>, AppError> {
+    let mut ids: Vec<UserId> = Vec::with_capacity(requests.len() * 2);
+    for r in &requests {
+        ids.push(r.creator_user_id);
+        if let Some(assignee) = r.assignee_user_id {
+            ids.push(assignee);
+        }
+    }
+    let users = resolve::user_map(&state.user, &state.group, ids).await?;
+    Ok(requests
+        .iter()
+        .map(|r| {
+            let creator = resolve::summary_from(&users, r.creator_user_id);
+            let assignee = r.assignee_user_id.map(|a| resolve::summary_from(&users, a));
+            dto::request_dto(r, creator, assignee)
+        })
+        .collect())
 }
 
 async fn create(
@@ -350,30 +351,28 @@ async fn add_attachment(
     )))
 }
 
-/// Resolves one request's creator + assignee summaries.
-async fn single(state: &AppState, request: &Request) -> Result<RequestDto, AppError> {
-    let creator = resolve::user_summary(&state.user, &state.group, request.creator_user_id).await?;
-    let assignee =
-        resolve::opt_user_summary(&state.user, &state.group, request.assignee_user_id).await?;
-    Ok(dto::request_dto(request, creator, assignee))
-}
-
-/// Resolves a batch of requests, deduplicating user lookups.
-async fn many(state: &AppState, requests: Vec<Request>) -> Result<Vec<RequestDto>, AppError> {
-    let mut ids: Vec<UserId> = Vec::with_capacity(requests.len() * 2);
-    for r in &requests {
-        ids.push(r.creator_user_id);
-        if let Some(assignee) = r.assignee_user_id {
-            ids.push(assignee);
-        }
-    }
-    let users = resolve::user_map(&state.user, &state.group, ids).await?;
-    Ok(requests
-        .iter()
-        .map(|r| {
-            let creator = resolve::summary_from(&users, r.creator_user_id);
-            let assignee = r.assignee_user_id.map(|a| resolve::summary_from(&users, a));
-            dto::request_dto(r, creator, assignee)
-        })
-        .collect())
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/requests", routing::post(create).get(list))
+        .route("/requests/{id}", routing::get(detail).patch(update))
+        .route("/requests/{id}/submit", routing::post(submit))
+        .route("/requests/{id}/assign", routing::post(assign))
+        .route("/requests/{id}/start", routing::post(start))
+        .route("/requests/{id}/review", routing::post(review))
+        .route("/requests/{id}/approve", routing::post(approve))
+        .route("/requests/{id}/reject", routing::post(reject))
+        .route("/requests/{id}/cancel", routing::post(cancel))
+        .route("/requests/{id}/progress", routing::post(set_progress))
+        .route(
+            "/requests/{id}/attachments",
+            routing::post(add_attachment).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
+        .route(
+            "/requests/{id}/comments",
+            routing::get(list_comments).post(add_comment),
+        )
+        .route(
+            "/requests/{id}/comments/{comment_id}",
+            routing::patch(edit_comment).delete(delete_comment),
+        )
 }

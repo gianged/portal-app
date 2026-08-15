@@ -26,6 +26,10 @@ pub struct Request {
     pub updated_at: OffsetDateTime,
 }
 
+/// Lifecycle of a work request:
+/// `Draft -> Submitted -> Assigned -> InProgress -> Review -> Completed`.
+/// Review may send it back to `InProgress`; any non-terminal state may be
+/// cancelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestStatus {
@@ -38,6 +42,8 @@ pub enum RequestStatus {
     Cancelled,
 }
 
+/// Requester-set urgency. Advisory only; it orders queues and does not gate
+/// any transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestPriority {
@@ -60,6 +66,7 @@ impl RequestStatus {
         }
     }
 
+    /// Legal from `Draft` only.
     pub const fn try_submit(self) -> Result<Self, TransitionError> {
         match self {
             Self::Draft => Ok(Self::Submitted),
@@ -72,6 +79,7 @@ impl RequestStatus {
         }
     }
 
+    /// Legal from `Submitted` only; the sole path past submission.
     pub const fn try_assign(self) -> Result<Self, TransitionError> {
         match self {
             Self::Submitted => Ok(Self::Assigned),
@@ -84,6 +92,7 @@ impl RequestStatus {
         }
     }
 
+    /// Legal from `Assigned` only.
     pub const fn try_start(self) -> Result<Self, TransitionError> {
         match self {
             Self::Assigned => Ok(Self::InProgress),
@@ -96,6 +105,7 @@ impl RequestStatus {
         }
     }
 
+    /// Legal from `InProgress` only.
     pub const fn try_review(self) -> Result<Self, TransitionError> {
         match self {
             Self::InProgress => Ok(Self::Review),
@@ -108,6 +118,7 @@ impl RequestStatus {
         }
     }
 
+    /// Legal from `Review` only, never straight from `InProgress`. Terminal.
     pub const fn try_complete(self) -> Result<Self, TransitionError> {
         match self {
             Self::Review => Ok(Self::Completed),
@@ -133,6 +144,7 @@ impl RequestStatus {
         }
     }
 
+    /// Legal from any non-terminal state. Terminal.
     pub const fn try_cancel(self) -> Result<Self, TransitionError> {
         match self {
             Self::Draft | Self::Submitted | Self::Assigned | Self::InProgress | Self::Review => {
@@ -173,6 +185,7 @@ impl Request {
         Ok(())
     }
 
+    /// Stamps `completed_at`; only reachable from `Review`.
     pub fn complete(&mut self, now: OffsetDateTime) -> Result<(), TransitionError> {
         self.status = self.status.try_complete()?;
         self.completed_at = Some(now);

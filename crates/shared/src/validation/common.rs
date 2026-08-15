@@ -1,6 +1,6 @@
 use crate::errors::SharedError;
 
-// App-level field bounds; Postgres columns are uncapped `TEXT`, so the frontend uses these for `maxlength`.
+// Postgres columns uncapped `TEXT`; sole source of bounds, frontend `maxlength` included.
 pub const NAME_MIN: usize = 1;
 pub const NAME_MAX: usize = 120;
 pub const TITLE_MAX: usize = 200;

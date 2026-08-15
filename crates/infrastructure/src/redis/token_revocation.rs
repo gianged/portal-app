@@ -35,6 +35,18 @@ static GET_WITH_TTL: LazyLock<Script> = LazyLock::new(|| {
     )
 });
 
+fn denylist_key(jti: Uuid) -> String {
+    format!("portal:auth:denylist:{jti}")
+}
+
+fn version_key(user: UserId) -> String {
+    format!("portal:auth:tokenver:{}", user.0)
+}
+
+fn backend<E: Display>(e: E) -> TokenRevocationError {
+    TokenRevocationError::Backend(e.to_string())
+}
+
 impl RedisTokenRevocation {
     pub async fn new(url: &str, version_ttl_secs: u64) -> Result<Self, TokenRevocationError> {
         let conn = connect::connect_manager(url).await.map_err(backend)?;
@@ -89,16 +101,4 @@ impl TokenRevocation for RedisTokenRevocation {
             .await
             .map_err(backend)
     }
-}
-
-fn denylist_key(jti: Uuid) -> String {
-    format!("portal:auth:denylist:{jti}")
-}
-
-fn version_key(user: UserId) -> String {
-    format!("portal:auth:tokenver:{}", user.0)
-}
-
-fn backend<E: Display>(e: E) -> TokenRevocationError {
-    TokenRevocationError::Backend(e.to_string())
 }

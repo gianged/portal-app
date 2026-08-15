@@ -24,19 +24,23 @@ use crate::{
     extractors::{auth_user::AuthUser, validated_json::ValidatedJson},
 };
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/leave/balance", routing::get(my_balance))
-        .route("/leave/statement", routing::get(my_statement))
-        .route("/users/{id}/leave/balance", routing::get(user_balance))
-        .route("/users/{id}/leave/grant", routing::put(set_grant))
-        .route("/users/{id}/leave/adjust", routing::post(adjust))
-}
-
 #[derive(Deserialize)]
 struct RangeQuery {
     from: Date,
     to: Date,
+}
+
+/// Available days (as of today) plus the per-year grant breakdown; the service
+/// gates who may view whom.
+async fn balance_for(
+    state: &AppState,
+    actor: UserId,
+    target: UserId,
+) -> Result<LeaveBalanceDto, AppError> {
+    let today = OffsetDateTime::now_utc().date();
+    let available = state.leave.balance_of(actor, target, today).await?;
+    let grants = state.leave.grants_of(actor, target).await?;
+    Ok(dto::leave_balance_dto(available, &grants))
 }
 
 async fn my_balance(
@@ -87,15 +91,11 @@ async fn adjust(
     Ok(Json(balance_for(&state, auth.user_id, target).await?))
 }
 
-/// Available days (as of today) plus the per-year grant breakdown; the service
-/// gates who may view whom.
-async fn balance_for(
-    state: &AppState,
-    actor: UserId,
-    target: UserId,
-) -> Result<LeaveBalanceDto, AppError> {
-    let today = OffsetDateTime::now_utc().date();
-    let available = state.leave.balance_of(actor, target, today).await?;
-    let grants = state.leave.grants_of(actor, target).await?;
-    Ok(dto::leave_balance_dto(available, &grants))
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/leave/balance", routing::get(my_balance))
+        .route("/leave/statement", routing::get(my_statement))
+        .route("/users/{id}/leave/balance", routing::get(user_balance))
+        .route("/users/{id}/leave/grant", routing::put(set_grant))
+        .route("/users/{id}/leave/adjust", routing::post(adjust))
 }

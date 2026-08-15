@@ -125,6 +125,16 @@ pub fn LoginForm() -> impl IntoView {
     }
 }
 
+fn auth_loader() -> AnyView {
+    let cls = theme::class(format!(
+        "font-family: {ff}; font-size: {fs}; color: {c};",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_BODY,
+        c = color::TEXT_MUTED,
+    ));
+    view! { <Center><span class=cls>"Loading…"</span></Center> }.into_any()
+}
+
 /// Route guard: waits for session bootstrap ([`AuthState::loaded`]), then renders children for a signed-in user or redirects to `/login`.
 #[component]
 pub fn RequireAuth(children: ChildrenFn) -> impl IntoView {
@@ -148,14 +158,4 @@ pub fn RequireAuth(children: ChildrenFn) -> impl IntoView {
             }
         }}
     }
-}
-
-fn auth_loader() -> AnyView {
-    let cls = theme::class(format!(
-        "font-family: {ff}; font-size: {fs}; color: {c};",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_BODY,
-        c = color::TEXT_MUTED,
-    ));
-    view! { <Center><span class=cls>"Loading…"</span></Center> }.into_any()
 }

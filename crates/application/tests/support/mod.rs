@@ -29,13 +29,13 @@ use domain::{
         authz_client::{AuthzClient, RelationTuple},
         event_publisher::EventPublisher,
         file_storage::{FileStorage, StorageObject},
-        job_queue::JobQueue,
+        job_queue::{JobQueue, Queue},
         token_revocation::TokenRevocation,
     },
     repository::{
-        ChatAttachmentRepository, ChatRepository, DayOffRepository, GroupRepository,
-        HolidayRepository, LeaveBalanceRepository, OutboxRecord, ProjectRepository,
-        RequestRepository, TicketRepository, UserRepository,
+        AnnouncementRepository, ChannelRepository, ChatAttachmentRepository, DayOffRepository,
+        GroupRepository, HolidayRepository, LeaveBalanceRepository, MessageRepository,
+        OutboxRecord, ProjectRepository, RequestRepository, TicketRepository, UserRepository,
     },
 };
 use time::{Date, OffsetDateTime};
@@ -359,7 +359,12 @@ impl ProjectRepository for FakeProjects {
         project: &Project,
         _outbox: &[OutboxRecord],
     ) -> Result<(), RepositoryError> {
-        self.projects.lock().unwrap().push(project.clone());
+        let mut v = self.projects.lock().unwrap();
+        if let Some(existing) = v.iter_mut().find(|p| p.id == project.id) {
+            *existing = project.clone();
+        } else {
+            v.push(project.clone());
+        }
         Ok(())
     }
     async fn list_collaborators(
@@ -420,9 +425,15 @@ impl ProjectRepository for FakeProjects {
     }
     async fn save_invite(
         &self,
-        _invite: &ProjectInvite,
+        invite: &ProjectInvite,
         _outbox: &[OutboxRecord],
     ) -> Result<(), RepositoryError> {
+        let mut v = self.invites.lock().unwrap();
+        if let Some(existing) = v.iter_mut().find(|i| i.id == invite.id) {
+            *existing = invite.clone();
+        } else {
+            v.push(invite.clone());
+        }
         Ok(())
     }
 }
@@ -601,7 +612,7 @@ impl FakeChats {
 }
 
 #[async_trait]
-impl ChatRepository for FakeChats {
+impl ChannelRepository for FakeChats {
     async fn find_channel(&self, _id: ChannelId) -> Result<Option<Channel>, RepositoryError> {
         Ok(None)
     }
@@ -661,6 +672,10 @@ impl ChatRepository for FakeChats {
     ) -> Result<(), RepositoryError> {
         Ok(())
     }
+}
+
+#[async_trait]
+impl MessageRepository for FakeChats {
     async fn list_messages(
         &self,
         _channel_id: ChannelId,
@@ -679,6 +694,10 @@ impl ChatRepository for FakeChats {
     async fn save_message(&self, _message: &Message) -> Result<(), RepositoryError> {
         Ok(())
     }
+}
+
+#[async_trait]
+impl AnnouncementRepository for FakeChats {
     async fn find_announcement(
         &self,
         _channel_id: ChannelId,
@@ -724,7 +743,7 @@ pub struct FakeJobs;
 
 #[async_trait]
 impl JobQueue for FakeJobs {
-    async fn enqueue(&self, _queue: &str, _payload: &[u8]) -> Result<(), JobError> {
+    async fn enqueue(&self, _queue: Queue, _payload: &[u8]) -> Result<(), JobError> {
         Ok(())
     }
 }
@@ -732,17 +751,17 @@ impl JobQueue for FakeJobs {
 /// Job queue that records every enqueue, for repair-path assertions.
 #[derive(Default)]
 pub struct RecordingJobs {
-    pub jobs: Mutex<Vec<(String, Vec<u8>)>>,
+    pub jobs: Mutex<Vec<(Queue, Vec<u8>)>>,
 }
 
 impl RecordingJobs {
     /// Payloads enqueued on `queue`.
-    pub fn on(&self, queue: &str) -> Vec<Vec<u8>> {
+    pub fn on(&self, queue: Queue) -> Vec<Vec<u8>> {
         self.jobs
             .lock()
             .unwrap()
             .iter()
-            .filter(|(q, _)| q == queue)
+            .filter(|(q, _)| *q == queue)
             .map(|(_, p)| p.clone())
             .collect()
     }
@@ -750,11 +769,8 @@ impl RecordingJobs {
 
 #[async_trait]
 impl JobQueue for RecordingJobs {
-    async fn enqueue(&self, queue: &str, payload: &[u8]) -> Result<(), JobError> {
-        self.jobs
-            .lock()
-            .unwrap()
-            .push((queue.to_owned(), payload.to_vec()));
+    async fn enqueue(&self, queue: Queue, payload: &[u8]) -> Result<(), JobError> {
+        self.jobs.lock().unwrap().push((queue, payload.to_vec()));
         Ok(())
     }
 }

@@ -1,3 +1,7 @@
+//! The one place an `application::Error` becomes a status code and a
+//! `{code, message}` body. The match is exhaustive, so a new error variant is a
+//! compile error here rather than a silent 500.
+
 use axum::{
     Json,
     http::StatusCode,
@@ -96,15 +100,13 @@ impl AppError {
                 application::Error::Transition(err) => {
                     (StatusCode::CONFLICT, ErrorCode::Conflict, err.to_string())
                 }
-                // A crafted or malformed storage key is the caller's fault, not
-                // a backend fault, and must not page anyone as a 500.
+                // malformed key = caller fault; a 500 here would page someone
                 application::Error::Storage(StorageError::InvalidKey(_)) => (
                     StatusCode::BAD_REQUEST,
                     ErrorCode::Validation,
                     "invalid storage key".to_owned(),
                 ),
-                // Optimistic-lock losers and DB-constraint backstops are client
-                // conflicts, never 500s; the raw DB detail stays server-side.
+                // lock losers + constraint backstops: client conflicts; DB detail stays server-side
                 application::Error::Repository(
                     RepositoryError::Conflict(_) | RepositoryError::Stale,
                 ) => (

@@ -19,17 +19,13 @@ use axum::{
 use serde::Deserialize;
 use time::OffsetDateTime;
 
-use domain::{error::StorageError, ports::file_storage::FileStorage};
+use domain::error::StorageError;
 
 use crate::{
     app::AppState,
     error::{AppError, AuthError},
     extractors::auth_user::AuthUser,
 };
-
-pub fn router() -> Router<AppState> {
-    Router::new().route("/files/{*key}", routing::get(download))
-}
 
 /// Query string carried by a presigned download URL.
 #[derive(Deserialize)]
@@ -38,57 +34,6 @@ struct SignedParams {
     exp: i64,
     /// Lowercase-hex HMAC-SHA256 over `key|exp|user`.
     sig: String,
-}
-
-async fn download(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    Path(key): Path<String>,
-    Query(params): Query<SignedParams>,
-) -> Result<Response, AppError> {
-    // Signature must be minted for the authenticated caller - a forwarded link fails here before expiry.
-    if !state.signed_url.verify_for(
-        &key,
-        auth.user_id,
-        params.exp,
-        &params.sig,
-        OffsetDateTime::now_utc(),
-    ) {
-        return Err(AppError::Auth(AuthError::Invalid));
-    }
-
-    let bytes = state.storage.get(&key).await.map_err(|e| match e {
-        StorageError::NotFound => AppError::Domain(application::Error::NotFound("file")),
-        other @ (StorageError::InvalidKey(_) | StorageError::Backend(_)) => {
-            AppError::Domain(application::Error::Storage(other))
-        }
-    })?;
-
-    let (mime, inline) = guess_mime(&key);
-    let disposition = if inline {
-        HeaderValue::from_static("inline")
-    } else {
-        attachment_disposition(&key)
-    };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::CONTENT_DISPOSITION, disposition)
-        .header(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        )
-        // Sandbox strips script execution + same-origin even if a doc type slips through; overrides the API-wide CSP.
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("sandbox"),
-        )
-        .header(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("private, max-age=300"),
-        )
-        .body(Body::from(bytes))
-        .map_err(|e| AppError::Validation(format!("failed to build file response: {e}")))
 }
 
 /// Infers a MIME from the key extension (storage drops it on write). Returns
@@ -130,4 +75,59 @@ fn attachment_disposition(key: &str) -> HeaderValue {
     };
     HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
         .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
+async fn download(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(key): Path<String>,
+    Query(params): Query<SignedParams>,
+) -> Result<Response, AppError> {
+    // signature bound to the authenticated caller; forwarded link fails before expiry
+    if !state.signed_url.verify_for(
+        &key,
+        auth.user_id,
+        params.exp,
+        &params.sig,
+        OffsetDateTime::now_utc(),
+    ) {
+        return Err(AppError::Auth(AuthError::Invalid));
+    }
+
+    let bytes = state.storage.get(&key).await.map_err(|e| match e {
+        StorageError::NotFound => AppError::Domain(application::Error::NotFound("file")),
+        other @ (StorageError::InvalidKey(_) | StorageError::Backend(_)) => {
+            AppError::Domain(application::Error::Storage(other))
+        }
+    })?;
+
+    let (mime, inline) = guess_mime(&key);
+    let disposition = if inline {
+        HeaderValue::from_static("inline")
+    } else {
+        attachment_disposition(&key)
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        )
+        // sandbox: strips scripts + same-origin if a doc type slips through; overrides API-wide CSP
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox"),
+        )
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=300"),
+        )
+        .body(Body::from(bytes))
+        .map_err(|e| AppError::Validation(format!("failed to build file response: {e}")))
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new().route("/files/{*key}", routing::get(download))
 }

@@ -95,6 +95,16 @@ pub fn load_error(e: &FrontendError) -> AnyView {
     view! { <ErrorCallout display=ErrorDisplay::from(e) /> }.into_any()
 }
 
+fn note_view(text: &str, padding: &str) -> AnyView {
+    let cls = theme::class(format!(
+        "padding: {padding}; font-family: {ff}; font-size: {fs}; color: {c};",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_SMALL,
+        c = color::TEXT_MUTED,
+    ));
+    view! { <div class=cls>{text.to_owned()}</div> }.into_any()
+}
+
 /// A small inline status line (loading / empty). Error states use
 /// [`load_error`] instead.
 #[must_use]
@@ -106,14 +116,4 @@ pub fn note(text: &str) -> AnyView {
 #[must_use]
 pub fn note_inline(text: &str) -> AnyView {
     note_view(text, "0")
-}
-
-fn note_view(text: &str, padding: &str) -> AnyView {
-    let cls = theme::class(format!(
-        "padding: {padding}; font-family: {ff}; font-size: {fs}; color: {c};",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_SMALL,
-        c = color::TEXT_MUTED,
-    ));
-    view! { <div class=cls>{text.to_owned()}</div> }.into_any()
 }

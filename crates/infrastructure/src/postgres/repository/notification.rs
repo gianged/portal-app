@@ -12,6 +12,9 @@ use domain::{
 
 use crate::postgres::{enums::SqlNotificationKind, mappers};
 
+/// [`NotificationRepository`] over `notification.notifications`. `save_broadcast`
+/// writes the whole recipient set in one statement so a company-wide fan-out
+/// is a handful of round trips.
 pub struct PgNotificationRepo {
     pool: PgPool,
 }
@@ -162,8 +165,7 @@ impl NotificationRepository for PgNotificationRepo {
         at: OffsetDateTime,
     ) -> Result<u64, RepositoryError> {
         let ids: Vec<Uuid> = ids.iter().map(|i| i.0).collect();
-        // Idempotent: WHERE read_at IS NULL preserves the original timestamp on
-        // repeat calls. Empty $2 means "all unread".
+        // idempotent: read_at IS NULL keeps the first timestamp; empty $2 = all unread
         let result = sqlx::query!(
             r#"UPDATE notification.notifications
                SET read_at = $3

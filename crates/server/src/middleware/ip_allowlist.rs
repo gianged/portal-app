@@ -57,9 +57,7 @@ impl IpAllowlist {
             return Some(peer);
         }
         let forwarded = headers.get("x-forwarded-for")?.to_str().ok()?;
-        // Right-to-left: proxies append, so trusted hops are skipped until the
-        // first address a trusted proxy actually saw. A malformed hop poisons
-        // the chain rather than being skipped.
+        // right-to-left: proxies append; a malformed hop poisons the chain, never skipped
         for hop in forwarded.rsplit(',') {
             let ip: IpAddr = hop.trim().parse().ok()?;
             if !self.is_trusted_proxy(ip) {

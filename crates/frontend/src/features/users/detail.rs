@@ -26,139 +26,13 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, space, typography};
 use crate::util::format;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::{Invalidate, mutate, mutate_versioned};
 
 fn status_variant(s: UserStatus) -> BadgeVariant {
     match s {
         UserStatus::Active => BadgeVariant::Success,
         UserStatus::Pending => BadgeVariant::Warning,
         UserStatus::Deactivated => BadgeVariant::Neutral,
-    }
-}
-
-#[component]
-pub fn UserDetail(#[prop(into)] id: Signal<Option<UserId>>) -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let auth = use_context::<AuthState>().expect("AuthState context");
-    let profile: Loadable<UserProfileDto> = Loadable::new();
-    let reload = RwSignal::new(0u32);
-    let edit_open = RwSignal::new(false);
-    let pwd_open = RwSignal::new(false);
-    let reset_open = RwSignal::new(false);
-
-    Effect::new(move |_| {
-        let _ = reload.get();
-        if let Some(uid) = id.get() {
-            load::load(profile, api::get(uid));
-        }
-    });
-
-    let set_active = move |activate: bool| {
-        let Some(uid) = id.get_untracked() else {
-            return;
-        };
-        task::spawn_local(async move {
-            let result = if activate {
-                api::reactivate(uid).await.map(|_| ())
-            } else {
-                api::deactivate(uid).await
-            };
-            match result {
-                Ok(()) => {
-                    toast.success(if activate {
-                        "User reactivated"
-                    } else {
-                        "User deactivated"
-                    });
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        reload.update(|n| *n += 1);
-                    }
-                }
-            }
-        });
-    };
-
-    let open_edit = Callback::new(move |_| edit_open.set(true));
-    let open_pwd = Callback::new(move |_| pwd_open.set(true));
-    let open_reset = Callback::new(move |_| reset_open.set(true));
-    let saved = Callback::new(move |()| reload.update(|n| *n += 1));
-
-    view! {
-        <Stack gap=Gap::Lg>
-            {ui::back_link("/users", "Back to people")}
-            {move || match profile.get() {
-                None => load::note("Loading profile…"),
-                Some(Err(e)) => load::load_error(&e),
-                Some(Ok(p)) => {
-                    let name = p.full_name.clone();
-                    let status = p.status;
-                    let ep_name = p.full_name.clone();
-                    let ep_phone = p.phone.clone().unwrap_or_default();
-                    let ep_tz = p.timezone.clone();
-                    let title_v = ui::page_title(&p.full_name);
-                    let email_v = ui::subtle(&p.email);
-                    let fields_v = profile_fields(&p);
-                    let deactivate_cb = Callback::new(move |_| set_active(false));
-                    let reactivate_cb = Callback::new(move |_| set_active(true));
-                    let action = match status {
-                        UserStatus::Deactivated => view! {
-                            <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=reactivate_cb>"Reactivate"</Button>
-                        }.into_any(),
-                        _ => view! {
-                            <Button variant=ButtonVariant::Destructive size=ButtonSize::Sm on_click=deactivate_cb>"Deactivate"</Button>
-                        }.into_any(),
-                    };
-                    let viewer = auth.user.get();
-                    let is_self = viewer.as_ref().map(|u| u.id) == id.get();
-                    let is_hr = viewer.as_ref().is_some_and(|u| u.role == UserRole::Hr);
-                    let pwd_action = is_self.then(|| view! {
-                        <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm on_click=open_pwd>"Change password"</Button>
-                    });
-                    let reset_action = (is_hr && !is_self).then(|| view! {
-                        <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm on_click=open_reset>"Reset password"</Button>
-                    });
-                    view! {
-                        <Stack gap=Gap::Lg>
-                            <Card>
-                                <Stack gap=Gap::Md>
-                                    <Cluster gap=Gap::Sm justify="space-between".to_string()>
-                                        <Cluster gap=Gap::Sm>
-                                            <Avatar name=name.clone() size=AvatarSize::Lg tone=format::tone_for(&name) />
-                                            <Stack gap=Gap::Xs>
-                                                {title_v}
-                                                {email_v}
-                                            </Stack>
-                                        </Cluster>
-                                        <Cluster gap=Gap::Xs>
-                                            <Badge variant=status_variant(status)>{status.label()}</Badge>
-                                            <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm on_click=open_edit>
-                                                <Icon name=IconName::Edit size=14 /> "Edit"
-                                            </Button>
-                                            {pwd_action}
-                                            {reset_action}
-                                            {action}
-                                        </Cluster>
-                                    </Cluster>
-                                    {fields_v}
-                                </Stack>
-                            </Card>
-                            <EditProfileDialog
-                                open=edit_open
-                                id=id
-                                full_name=ep_name
-                                phone=ep_phone
-                                timezone=ep_tz
-                                on_saved=saved
-                            />
-                        </Stack>
-                    }.into_any()
-                }
-            }}
-            <ChangePasswordDialog open=pwd_open />
-            <ResetPasswordDialog open=reset_open id=id />
-        </Stack>
     }
 }
 
@@ -250,9 +124,6 @@ fn ResetPasswordDialog(
     let cancel = Callback::new(move |_| open.set(false));
 
     let submit = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
         let Some(uid) = id.get_untracked() else {
             return;
         };
@@ -263,18 +134,16 @@ fn ResetPasswordDialog(
             toast.error(e.to_string());
             return;
         }
-        submitting.set(true);
-        task::spawn_local(async move {
-            match api::reset_password(uid, &req).await {
-                Ok(()) => {
-                    toast.success("Temporary password set — share it securely");
-                    password.set(String::new());
-                    open.set(false);
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            submitting.set(false);
-        });
+        mutate(
+            submitting,
+            toast,
+            async move { api::reset_password(uid, &req).await },
+            move |()| {
+                toast.success("Temporary password set — share it securely");
+                password.set(String::new());
+                open.set(false);
+            },
+        );
     });
 
     view! {
@@ -355,9 +224,6 @@ fn EditProfileDialog(
     let cancel = Callback::new(move |_| open.set(false));
 
     let submit = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
         let Some(uid) = id.get_untracked() else {
             return;
         };
@@ -373,23 +239,18 @@ fn EditProfileDialog(
             toast.error(e.to_string());
             return;
         }
-        submitting.set(true);
-        task::spawn_local(async move {
-            match api::update(uid, &req).await {
-                Ok(_) => {
-                    toast.success("Profile updated");
-                    open.set(false);
-                    on_saved.run(());
-                }
-                Err(e) => {
-                    // Dialog stays open so the typed input survives the refetch.
-                    if toast.error_or_conflict(&e) {
-                        on_saved.run(());
-                    }
-                }
-            }
-            submitting.set(false);
-        });
+        mutate_versioned(
+            submitting,
+            toast,
+            async move { api::update(uid, &req).await },
+            move |_| {
+                toast.success("Profile updated");
+                open.set(false);
+                on_saved.run(());
+            },
+            // Dialog stays open so the typed input survives the refetch.
+            move || on_saved.run(()),
+        );
     });
 
     view! {
@@ -418,5 +279,132 @@ fn EditProfileDialog(
                 </Button>
             </DialogFooter>
         </Dialog>
+    }
+}
+
+#[component]
+pub fn UserDetail(#[prop(into)] id: Signal<Option<UserId>>) -> impl IntoView {
+    let toast = use_context::<ToastState>().expect("ToastState context");
+    let auth = use_context::<AuthState>().expect("AuthState context");
+    let profile: Loadable<UserProfileDto> = Loadable::new();
+    let reload = Invalidate::new();
+    let edit_open = RwSignal::new(false);
+    let pwd_open = RwSignal::new(false);
+    let reset_open = RwSignal::new(false);
+
+    Effect::new(move |_| {
+        let _ = reload.get();
+        if let Some(uid) = id.get() {
+            load::load(profile, api::get(uid));
+        }
+    });
+
+    let set_active = move |activate: bool| {
+        let Some(uid) = id.get_untracked() else {
+            return;
+        };
+        task::spawn_local(async move {
+            let result = if activate {
+                api::reactivate(uid).await.map(|_| ())
+            } else {
+                api::deactivate(uid).await
+            };
+            match result {
+                Ok(()) => {
+                    toast.success(if activate {
+                        "User reactivated"
+                    } else {
+                        "User deactivated"
+                    });
+                    reload.bump();
+                }
+                Err(e) => {
+                    if toast.error_or_conflict(&e) {
+                        reload.bump();
+                    }
+                }
+            }
+        });
+    };
+
+    let open_edit = Callback::new(move |_| edit_open.set(true));
+    let open_pwd = Callback::new(move |_| pwd_open.set(true));
+    let open_reset = Callback::new(move |_| reset_open.set(true));
+    let saved = Callback::new(move |()| reload.bump());
+
+    view! {
+        <Stack gap=Gap::Lg>
+            {ui::back_link("/users", "Back to people")}
+            {move || match profile.get() {
+                None => load::note("Loading profile…"),
+                Some(Err(e)) => load::load_error(&e),
+                Some(Ok(p)) => {
+                    let name = p.full_name.clone();
+                    let status = p.status;
+                    let ep_name = p.full_name.clone();
+                    let ep_phone = p.phone.clone().unwrap_or_default();
+                    let ep_tz = p.timezone.clone();
+                    let title_v = ui::page_title(&p.full_name);
+                    let email_v = ui::subtle(&p.email);
+                    let fields_v = profile_fields(&p);
+                    let deactivate_cb = Callback::new(move |_| set_active(false));
+                    let reactivate_cb = Callback::new(move |_| set_active(true));
+                    let action = match status {
+                        UserStatus::Deactivated => view! {
+                            <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=reactivate_cb>"Reactivate"</Button>
+                        }.into_any(),
+                        _ => view! {
+                            <Button variant=ButtonVariant::Destructive size=ButtonSize::Sm on_click=deactivate_cb>"Deactivate"</Button>
+                        }.into_any(),
+                    };
+                    let viewer = auth.user.get();
+                    let is_self = viewer.as_ref().map(|u| u.id) == id.get();
+                    let is_hr = viewer.as_ref().is_some_and(|u| u.role == UserRole::Hr);
+                    let pwd_action = is_self.then(|| view! {
+                        <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm on_click=open_pwd>"Change password"</Button>
+                    });
+                    let reset_action = (is_hr && !is_self).then(|| view! {
+                        <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm on_click=open_reset>"Reset password"</Button>
+                    });
+                    view! {
+                        <Stack gap=Gap::Lg>
+                            <Card>
+                                <Stack gap=Gap::Md>
+                                    <Cluster gap=Gap::Sm justify="space-between".to_string()>
+                                        <Cluster gap=Gap::Sm>
+                                            <Avatar name=name.clone() size=AvatarSize::Lg tone=format::tone_for(&name) />
+                                            <Stack gap=Gap::Xs>
+                                                {title_v}
+                                                {email_v}
+                                            </Stack>
+                                        </Cluster>
+                                        <Cluster gap=Gap::Xs>
+                                            <Badge variant=status_variant(status)>{status.label()}</Badge>
+                                            <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm on_click=open_edit>
+                                                <Icon name=IconName::Edit size=14 /> "Edit"
+                                            </Button>
+                                            {pwd_action}
+                                            {reset_action}
+                                            {action}
+                                        </Cluster>
+                                    </Cluster>
+                                    {fields_v}
+                                </Stack>
+                            </Card>
+                            <EditProfileDialog
+                                open=edit_open
+                                id=id
+                                full_name=ep_name
+                                phone=ep_phone
+                                timezone=ep_tz
+                                on_saved=saved
+                            />
+                        </Stack>
+                    }.into_any()
+                }
+            }}
+            <ChangePasswordDialog open=pwd_open />
+            <ResetPasswordDialog open=reset_open id=id />
+        </Stack>
     }
 }

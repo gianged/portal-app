@@ -21,6 +21,39 @@ pub(crate) struct CommentsQuery {
     limit: Option<u32>,
 }
 
+/// Resolves one comment's author summary.
+async fn single(
+    state: &AppState,
+    viewer: UserId,
+    comment: &Comment,
+) -> Result<CommentDto, AppError> {
+    let author = resolve::user_summary(&state.user, &state.group, comment.author_user_id).await?;
+    let now = OffsetDateTime::now_utc();
+    Ok(dto::comment_dto(comment, author, viewer, now))
+}
+
+/// Resolves a page of comments with one deduped author lookup.
+async fn many(
+    state: &AppState,
+    viewer: UserId,
+    comments: Vec<Comment>,
+) -> Result<Vec<CommentDto>, AppError> {
+    let authors = resolve::user_map(
+        &state.user,
+        &state.group,
+        comments.iter().map(|c| c.author_user_id),
+    )
+    .await?;
+    let now = OffsetDateTime::now_utc();
+    Ok(comments
+        .iter()
+        .map(|c| {
+            let author = resolve::summary_from(&authors, c.author_user_id);
+            dto::comment_dto(c, author, viewer, now)
+        })
+        .collect())
+}
+
 /// Lists a page of comments on `entity`.
 pub(crate) async fn list(
     state: &AppState,
@@ -66,37 +99,4 @@ pub(crate) async fn remove(
 ) -> Result<(), AppError> {
     state.comment.remove(viewer, entity, comment_id).await?;
     Ok(())
-}
-
-/// Resolves one comment's author summary.
-async fn single(
-    state: &AppState,
-    viewer: UserId,
-    comment: &Comment,
-) -> Result<CommentDto, AppError> {
-    let author = resolve::user_summary(&state.user, &state.group, comment.author_user_id).await?;
-    let now = OffsetDateTime::now_utc();
-    Ok(dto::comment_dto(comment, author, viewer, now))
-}
-
-/// Resolves a page of comments with one deduped author lookup.
-async fn many(
-    state: &AppState,
-    viewer: UserId,
-    comments: Vec<Comment>,
-) -> Result<Vec<CommentDto>, AppError> {
-    let authors = resolve::user_map(
-        &state.user,
-        &state.group,
-        comments.iter().map(|c| c.author_user_id),
-    )
-    .await?;
-    let now = OffsetDateTime::now_utc();
-    Ok(comments
-        .iter()
-        .map(|c| {
-            let author = resolve::summary_from(&authors, c.author_user_id);
-            dto::comment_dto(c, author, viewer, now)
-        })
-        .collect())
 }

@@ -14,49 +14,9 @@ use domain::{
 
 use crate::postgres::{enums::SqlFlexStatus, mappers};
 
+/// [`FlexHoursRepository`] over `attendance.flex_hours` and its segments.
 pub struct PgFlexRepo {
     pool: PgPool,
-}
-
-impl PgFlexRepo {
-    #[must_use]
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
-    }
-
-    /// Loads every segment belonging to the given flex ids in one query.
-    async fn segments_for(&self, flex_ids: &[Uuid]) -> Result<Vec<SegmentRow>, RepositoryError> {
-        sqlx::query_as!(
-            SegmentRow,
-            r#"SELECT id, flex_id, seq, start_at, end_at
-               FROM attendance.flex_segments
-               WHERE flex_id = ANY($1)
-               ORDER BY seq"#,
-            flex_ids,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(mappers::map_pg_error)
-    }
-
-    /// Attaches each request's segments (one batched lookup).
-    async fn hydrate(&self, rows: Vec<FlexRow>) -> Result<Vec<FlexHours>, RepositoryError> {
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-        let mut grouped: HashMap<Uuid, Vec<FlexSegment>> = HashMap::new();
-        for s in self.segments_for(&ids).await? {
-            grouped.entry(s.flex_id).or_default().push(s.into());
-        }
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let segments = grouped.remove(&r.id).unwrap_or_default();
-                flex_from_row(r, segments)
-            })
-            .collect())
-    }
 }
 
 struct FlexRow {
@@ -103,6 +63,47 @@ fn flex_from_row(r: FlexRow, segments: Vec<FlexSegment>) -> FlexHours {
         decision_note: r.decision_note,
         created_at: r.created_at,
         updated_at: r.updated_at,
+    }
+}
+
+impl PgFlexRepo {
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Loads every segment belonging to the given flex ids in one query.
+    async fn segments_for(&self, flex_ids: &[Uuid]) -> Result<Vec<SegmentRow>, RepositoryError> {
+        sqlx::query_as!(
+            SegmentRow,
+            r#"SELECT id, flex_id, seq, start_at, end_at
+               FROM attendance.flex_segments
+               WHERE flex_id = ANY($1)
+               ORDER BY seq"#,
+            flex_ids,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(mappers::map_pg_error)
+    }
+
+    /// Attaches each request's segments (one batched lookup).
+    async fn hydrate(&self, rows: Vec<FlexRow>) -> Result<Vec<FlexHours>, RepositoryError> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+        let mut grouped: HashMap<Uuid, Vec<FlexSegment>> = HashMap::new();
+        for s in self.segments_for(&ids).await? {
+            grouped.entry(s.flex_id).or_default().push(s.into());
+        }
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let segments = grouped.remove(&r.id).unwrap_or_default();
+                flex_from_row(r, segments)
+            })
+            .collect())
     }
 }
 

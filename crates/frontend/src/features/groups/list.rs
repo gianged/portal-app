@@ -1,6 +1,6 @@
 //! Group index: the org directory of group cards with a create dialog.
 
-use leptos::{prelude::*, task};
+use leptos::prelude::*;
 use leptos_router::components::A;
 
 use shared::dto::group::{CreateGroupRequest, GroupDto, GroupKind};
@@ -22,11 +22,12 @@ use crate::primitives::textarea::Textarea;
 use crate::state::toast::ToastState;
 use crate::theme::{self, color, space, typography};
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::{Invalidate, mutate};
 
 #[component]
 pub fn GroupsIndex() -> impl IntoView {
     let groups: Loadable<Vec<GroupDto>> = Loadable::new();
-    let reload = RwSignal::new(0u32);
+    let reload = Invalidate::new();
     let create_open = RwSignal::new(false);
 
     Effect::new(move |_| {
@@ -35,7 +36,7 @@ pub fn GroupsIndex() -> impl IntoView {
     });
 
     let open_create = Callback::new(move |_| create_open.set(true));
-    let created = Callback::new(move |()| reload.update(|n| *n += 1));
+    let created = Callback::new(move |()| reload.bump());
 
     view! {
         <Stack gap=Gap::Lg>
@@ -123,9 +124,6 @@ fn CreateGroupDialog(open: RwSignal<bool>, on_created: Callback<()>) -> impl Int
     let kind_value = Signal::derive(move || kind.get().as_str().to_owned());
 
     let submit = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
         name_err.set(None);
         desc_err.set(None);
         let n = name.get_untracked();
@@ -142,29 +140,27 @@ fn CreateGroupDialog(open: RwSignal<bool>, on_created: Callback<()>) -> impl Int
         if !ok {
             return;
         }
-        submitting.set(true);
         let req = CreateGroupRequest {
             name: n,
             description: d,
             kind: kind.get_untracked(),
         };
-        task::spawn_local(async move {
-            match api::create(&req).await {
-                Ok(created) => {
-                    if created.authz_pending {
-                        toast.success("Group created; permissions are still syncing");
-                    } else {
-                        toast.success("Group created");
-                    }
-                    name.set(String::new());
-                    description.set(String::new());
-                    open.set(false);
-                    on_created.run(());
+        mutate(
+            submitting,
+            toast,
+            async move { api::create(&req).await },
+            move |created: GroupDto| {
+                if created.authz_pending {
+                    toast.success("Group created; permissions are still syncing");
+                } else {
+                    toast.success("Group created");
                 }
-                Err(e) => toast.error_from(&e),
-            }
-            submitting.set(false);
-        });
+                name.set(String::new());
+                description.set(String::new());
+                open.set(false);
+                on_created.run(());
+            },
+        );
     });
 
     view! {

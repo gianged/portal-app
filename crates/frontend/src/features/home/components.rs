@@ -362,7 +362,7 @@ pub fn SidebarNav() -> impl IntoView {
                                         } else {
                                             base.clone()
                                         };
-                                        // Inbox count tracks the live unread badge; others use the static seed.
+                                        // inbox badge is live; others static seed
                                         let count_view = if item.href == "/inbox" {
                                             let cc = count_cls.clone();
                                             view! {
@@ -563,8 +563,7 @@ fn UserMenu() -> impl IntoView {
     let on_logout = Callback::new(move |_| {
         let navigate = navigate.clone();
         task::spawn_local(async move {
-            // Stop the socket first: revoking the session mid-connection would
-            // otherwise race the reconnect loop while logout is in flight.
+            // stop first: session revoke mid-connection races the reconnect loop
             ws.stop();
             if let Err(e) = api::logout().await {
                 toast.error_from(&e);
@@ -574,7 +573,7 @@ fn UserMenu() -> impl IntoView {
         });
     });
 
-    // The user is always present inside the authed shell, so resolve the profile href once (untracked).
+    // user always present inside the authed shell; href resolved once, untracked
     let profile_href = auth.user.with_untracked(|u| {
         u.as_ref()
             .map_or_else(|| "/users".to_owned(), |x| format!("/users/{}", x.id.0))

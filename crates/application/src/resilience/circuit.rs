@@ -71,6 +71,11 @@ impl CircuitBreaker {
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // poisoned state stays readable and self-correcting; recover, not propagate
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Try to admit a call. `Some` when closed, or when half-open with a free
     /// probe slot, or when an open cooldown has elapsed (which transitions the
     /// breaker to half-open and consumes the first probe slot). `None` while
@@ -134,8 +139,7 @@ impl CircuitBreaker {
                     };
                 }
             }
-            // A success against an open breaker is ignored: recovery is driven
-            // through `acquire` flipping it to half-open first.
+            // recovery only through `acquire` flipping to half-open first
             State::Open { .. } => {}
         }
     }
@@ -200,12 +204,6 @@ impl CircuitBreaker {
                 successes,
             };
         }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        // Poisoning only happens if a holder panicked mid-update; the state is
-        // still readable and self-correcting, so recover rather than propagate.
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

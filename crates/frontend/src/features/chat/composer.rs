@@ -21,6 +21,36 @@ use crate::theme::{self, color, radius, space, typography};
 
 const TYPING_THROTTLE_MS: u32 = 2_500;
 
+/// One pending-upload chip with a remove button.
+fn pending_chip(a: &ChatAttachmentDto, pending: RwSignal<Vec<ChatAttachmentDto>>) -> AnyView {
+    let chip_cls = theme::class(format!(
+        "display: inline-flex; align-items: center; gap: 6px; padding: 2px {p}; \
+         border: 1px solid {b}; border-radius: {r}; font-family: {ff}; font-size: {fs}; color: {c};",
+        p = space::D2,
+        b = color::BORDER,
+        r = radius::SM,
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_CAPTION,
+        c = color::TEXT_MUTED,
+    ));
+    let key = a.storage_key.clone();
+    let remove = Callback::new(move |_| {
+        let key = key.clone();
+        pending.update(|v| v.retain(|p| p.storage_key != key));
+    });
+    let filename = a.filename.clone();
+    view! {
+        <span class=chip_cls>
+            <Icon name=IconName::Paperclip size=12 />
+            {filename}
+            <Button variant=ButtonVariant::Icon size=ButtonSize::Sm on_click=remove>
+                <Icon name=IconName::Close size=12 />
+            </Button>
+        </span>
+    }
+    .into_any()
+}
+
 #[component]
 pub fn Composer(
     #[prop(into)] channel: Signal<Option<ChannelId>>,
@@ -182,34 +212,4 @@ pub fn Composer(
             <input type="file" class=hidden_input node_ref=file_ref on:change=on_file />
         </div>
     }
-}
-
-/// One pending-upload chip with a remove button.
-fn pending_chip(a: &ChatAttachmentDto, pending: RwSignal<Vec<ChatAttachmentDto>>) -> AnyView {
-    let chip_cls = theme::class(format!(
-        "display: inline-flex; align-items: center; gap: 6px; padding: 2px {p}; \
-         border: 1px solid {b}; border-radius: {r}; font-family: {ff}; font-size: {fs}; color: {c};",
-        p = space::D2,
-        b = color::BORDER,
-        r = radius::SM,
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_CAPTION,
-        c = color::TEXT_MUTED,
-    ));
-    let key = a.storage_key.clone();
-    let remove = Callback::new(move |_| {
-        let key = key.clone();
-        pending.update(|v| v.retain(|p| p.storage_key != key));
-    });
-    let filename = a.filename.clone();
-    view! {
-        <span class=chip_cls>
-            <Icon name=IconName::Paperclip size=12 />
-            {filename}
-            <Button variant=ButtonVariant::Icon size=ButtonSize::Sm on_click=remove>
-                <Icon name=IconName::Close size=12 />
-            </Button>
-        </span>
-    }
-    .into_any()
 }

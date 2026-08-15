@@ -13,6 +13,23 @@ use uuid::Uuid;
 use crate::primitives::badge::BadgeVariant;
 use crate::theme::color;
 
+fn month_abbr(month: Month) -> &'static str {
+    match month {
+        Month::January => "Jan",
+        Month::February => "Feb",
+        Month::March => "Mar",
+        Month::April => "Apr",
+        Month::May => "May",
+        Month::June => "Jun",
+        Month::July => "Jul",
+        Month::August => "Aug",
+        Month::September => "Sep",
+        Month::October => "Oct",
+        Month::November => "Nov",
+        Month::December => "Dec",
+    }
+}
+
 /// Compact "time ago" label (`just now`, `5m`, `3h`, `2d`), falling back to a
 /// short absolute date (`Jun 3`) past a week. Reads the clock via JS `Date`
 /// (the `time/wasm-bindgen` feature), so it is browser-only.
@@ -120,23 +137,6 @@ pub fn ticket_priority_variant(priority: TicketPriority) -> BadgeVariant {
     }
 }
 
-fn month_abbr(month: Month) -> &'static str {
-    match month {
-        Month::January => "Jan",
-        Month::February => "Feb",
-        Month::March => "Mar",
-        Month::April => "Apr",
-        Month::May => "May",
-        Month::June => "Jun",
-        Month::July => "Jul",
-        Month::August => "Aug",
-        Month::September => "Sep",
-        Month::October => "Oct",
-        Month::November => "Nov",
-        Month::December => "Dec",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,8 +152,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn relative_time_reads_browser_clock() {
-        // Exercises the `time/wasm-bindgen` feature: `now_utc()` resolves through
-        // the JS `Date` shim in-browser.
+        // exercises time/wasm-bindgen: now_utc() resolves through the JS Date shim
         let now = OffsetDateTime::now_utc();
         assert_eq!(relative_time(now), "just now");
     }

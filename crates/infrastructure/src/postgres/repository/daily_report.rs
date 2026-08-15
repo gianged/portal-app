@@ -17,56 +17,9 @@ use crate::postgres::{
     mappers,
 };
 
+/// [`DailyReportRepository`] over `attendance.daily_reports` and their entries.
 pub struct PgDailyReportRepo {
     pool: PgPool,
-}
-
-impl PgDailyReportRepo {
-    #[must_use]
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
-    }
-
-    /// Loads every entry belonging to the given report ids in one query.
-    async fn entries_for(&self, report_ids: &[Uuid]) -> Result<Vec<EntryRow>, RepositoryError> {
-        sqlx::query_as!(
-            EntryRow,
-            r#"SELECT
-                 id,
-                 daily_report_id,
-                 kind        AS "kind: SqlDailyReportEntryKind",
-                 description,
-                 request_id,
-                 hours::float8 AS "hours?",
-                 created_at
-               FROM attendance.daily_report_entries
-               WHERE daily_report_id = ANY($1)
-               ORDER BY created_at"#,
-            report_ids,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(mappers::map_pg_error)
-    }
-
-    /// Attaches each report's entries (one batched lookup) and assembles aggregates.
-    async fn hydrate(&self, reports: Vec<ReportRow>) -> Result<Vec<DailyReport>, RepositoryError> {
-        if reports.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<Uuid> = reports.iter().map(|r| r.id).collect();
-        let mut grouped: HashMap<Uuid, Vec<DailyReportEntry>> = HashMap::new();
-        for e in self.entries_for(&ids).await? {
-            grouped.entry(e.daily_report_id).or_default().push(e.into());
-        }
-        Ok(reports
-            .into_iter()
-            .map(|r| {
-                let entries = grouped.remove(&r.id).unwrap_or_default();
-                report_from_row(r, entries)
-            })
-            .collect())
-    }
 }
 
 // NUMERIC `hours` is read as float8 (no decimal feature) into Option<f64>.
@@ -122,6 +75,54 @@ fn report_from_row(r: ReportRow, entries: Vec<DailyReportEntry>) -> DailyReport 
         review_note: r.review_note,
         created_at: r.created_at,
         updated_at: r.updated_at,
+    }
+}
+
+impl PgDailyReportRepo {
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Loads every entry belonging to the given report ids in one query.
+    async fn entries_for(&self, report_ids: &[Uuid]) -> Result<Vec<EntryRow>, RepositoryError> {
+        sqlx::query_as!(
+            EntryRow,
+            r#"SELECT
+                 id,
+                 daily_report_id,
+                 kind        AS "kind: SqlDailyReportEntryKind",
+                 description,
+                 request_id,
+                 hours::float8 AS "hours?",
+                 created_at
+               FROM attendance.daily_report_entries
+               WHERE daily_report_id = ANY($1)
+               ORDER BY created_at"#,
+            report_ids,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(mappers::map_pg_error)
+    }
+
+    /// Attaches each report's entries (one batched lookup) and assembles aggregates.
+    async fn hydrate(&self, reports: Vec<ReportRow>) -> Result<Vec<DailyReport>, RepositoryError> {
+        if reports.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = reports.iter().map(|r| r.id).collect();
+        let mut grouped: HashMap<Uuid, Vec<DailyReportEntry>> = HashMap::new();
+        for e in self.entries_for(&ids).await? {
+            grouped.entry(e.daily_report_id).or_default().push(e.into());
+        }
+        Ok(reports
+            .into_iter()
+            .map(|r| {
+                let entries = grouped.remove(&r.id).unwrap_or_default();
+                report_from_row(r, entries)
+            })
+            .collect())
     }
 }
 

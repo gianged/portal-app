@@ -1,4 +1,5 @@
-//! The open channel's transcript: REST history merged with live [`ServerFrame`]s from the WebSocket, plus a typing indicator.
+//! The open channel's transcript: REST history merged with live
+//! [`ServerFrame`]s from the WebSocket, plus a typing indicator.
 
 use std::sync::LazyLock;
 
@@ -27,8 +28,227 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, radius, space, typography};
 use crate::util::format;
 use crate::util::load;
+use crate::util::mutate::mutate;
 
 const PAGE: u32 = 50;
+
+/// Row and attachment classes, built once; row rendering repeats per message.
+struct RowClasses {
+    row: String,
+    bodywrap: String,
+    meta: String,
+    author: String,
+    time: String,
+    text: String,
+    deleted: String,
+    actions: String,
+    img: String,
+    file: String,
+}
+
+static ROW_CLS: LazyLock<RowClasses> = LazyLock::new(|| RowClasses {
+    row: theme::class(format!(
+        "display: flex; gap: {g}; padding: {py} {px}; border-radius: {r}; \
+         &:hover {{ background: {bh}; }}",
+        g = space::D3,
+        py = space::D2,
+        px = space::D4,
+        r = radius::SM,
+        bh = color::BG_SUBTLE,
+    )),
+    bodywrap: theme::class("min-width: 0; flex: 1;"),
+    meta: theme::class("display: flex; align-items: center; gap: 8px; margin-bottom: 2px;"),
+    author: theme::class(format!(
+        "font-family: {ff}; font-size: {fs}; font-weight: {fw}; color: {c};",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_SMALL,
+        fw = typography::WEIGHT_SEMIBOLD,
+        c = color::TEXT_STRONG,
+    )),
+    time: theme::class(format!(
+        "font-family: {ff}; font-size: {fs}; color: {c};",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_TINY,
+        c = color::TEXT_FAINT,
+    )),
+    text: theme::class(format!(
+        "font-family: {ff}; font-size: {fs}; color: {c}; line-height: 1.5; word-wrap: break-word; \
+         white-space: pre-wrap;",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_SMALL,
+        c = color::TEXT,
+    )),
+    deleted: theme::class(format!(
+        "font-family: {ff}; font-size: {fs}; color: {c}; font-style: italic;",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_SMALL,
+        c = color::TEXT_FAINT,
+    )),
+    actions: theme::class("margin-left: auto;"),
+    img: theme::class(format!(
+        "max-width: 320px; max-height: 240px; border-radius: {r}; border: 1px solid {b}; \
+         display: block;",
+        r = radius::SM,
+        b = color::BORDER,
+    )),
+    file: theme::class(format!(
+        "display: inline-flex; align-items: center; gap: 6px; font-family: {ff}; \
+         font-size: {fs}; color: {c}; text-decoration: none; &:hover {{ color: {a}; }}",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_SMALL,
+        c = color::TEXT_MUTED,
+        a = color::ACCENT,
+    )),
+});
+
+/// Renders attachments: images inline, everything else as a paperclip file
+/// row; URLs are presigned per viewer.
+fn attachment_views(attachments: Vec<ChatAttachmentDto>) -> AnyView {
+    let views = attachments
+        .into_iter()
+        .map(|a| {
+            let href = a.download_url.clone();
+            if a.content_type.starts_with("image/") {
+                let img = ROW_CLS.img.clone();
+                let src = href.clone();
+                let alt = a.filename.clone();
+                view! {
+                    <a href=href target="_blank" rel="noopener">
+                        <img class=img src=src alt=alt />
+                    </a>
+                }
+                .into_any()
+            } else {
+                let file = ROW_CLS.file.clone();
+                let label = format!("{} ({})", a.filename, format::human_size(a.size_bytes));
+                view! {
+                    <a class=file href=href target="_blank" rel="noopener">
+                        <Icon name=IconName::Paperclip size=13 />
+                        {label}
+                    </a>
+                }
+                .into_any()
+            }
+        })
+        .collect_view();
+    view! { <Stack gap=Gap::Xs>{views}</Stack> }.into_any()
+}
+
+fn message_row(
+    m: &MessageDto,
+    channel: Option<ChannelId>,
+    me: Option<UserId>,
+    begin_edit: impl Fn(MessageId, String) + Copy + Send + Sync + 'static,
+    do_delete: impl Fn(ChannelId, MessageId) + Copy + Send + Sync + 'static,
+) -> AnyView {
+    let author = m.sender.full_name.clone();
+    let when = format::relative_time(m.created_at);
+    let deleted = m.deleted_at.is_some();
+    let edited = m.edited_at.is_some();
+    let is_mine = me.is_some() && me == Some(m.sender.id);
+    let mid = m.id;
+    let edit_seed = m.body.clone();
+    let body = m.body.clone();
+    let attachments = m.attachments.clone();
+
+    let cls = &*ROW_CLS;
+    let when_label = if edited && !deleted {
+        format!("{when} · edited")
+    } else {
+        when
+    };
+
+    // client-side gate only; server stays authority, failures surface as toasts
+    let controls = match (is_mine && !deleted).then_some(channel).flatten() {
+        Some(cid) => {
+            let edit_cb = Callback::new(move |_| begin_edit(mid, edit_seed.clone()));
+            let delete_cb = Callback::new(move |_| do_delete(cid, mid));
+            view! {
+                <div class=cls.actions.clone()>
+                    <Cluster gap=Gap::Xs>
+                        <Button variant=ButtonVariant::Ghost size=ButtonSize::Sm on_click=edit_cb>"Edit"</Button>
+                        <Button variant=ButtonVariant::Destructive size=ButtonSize::Sm on_click=delete_cb>"Delete"</Button>
+                    </Cluster>
+                </div>
+            }
+            .into_any()
+        }
+        None => ().into_any(),
+    };
+
+    view! {
+        <div class=cls.row.clone()>
+            <Avatar name=author.clone() size=AvatarSize::Sm tone=format::tone_for(&author) />
+            <div class=cls.bodywrap.clone()>
+                <div class=cls.meta.clone()>
+                    <span class=cls.author.clone()>{author}</span>
+                    <span class=cls.time.clone()>{when_label}</span>
+                    {controls}
+                </div>
+                {if deleted {
+                    view! { <div class=cls.deleted.clone()>"message deleted"</div> }.into_any()
+                } else {
+                    view! { <div class=cls.text.clone()>{body}</div> }.into_any()
+                }}
+                {if deleted || attachments.is_empty() {
+                    ().into_any()
+                } else {
+                    attachment_views(attachments)
+                }}
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
+#[component]
+fn MessageEditDialog(
+    open: RwSignal<bool>,
+    #[prop(into)] channel: Signal<Option<ChannelId>>,
+    #[prop(into)] message: Signal<Option<MessageId>>,
+    body: RwSignal<String>,
+) -> impl IntoView {
+    let toast = use_context::<ToastState>().expect("ToastState context");
+    let submitting = RwSignal::new(false);
+    let on_close = Callback::new(move |()| open.set(false));
+    let cancel = Callback::new(move |_| open.set(false));
+
+    let submit = Callback::new(move |_| {
+        let (Some(cid), Some(mid)) = (channel.get_untracked(), message.get_untracked()) else {
+            return;
+        };
+        let b = body.get_untracked();
+        if let Err(e) = chat::validate_message_body(&b) {
+            toast.error(e.to_string());
+            return;
+        }
+        let req = EditMessageRequest { body: b };
+        mutate(
+            submitting,
+            toast,
+            async move { api::edit(cid, mid, &req).await },
+            move |_| {
+                toast.success("Message updated");
+                open.set(false);
+            },
+        );
+    });
+
+    view! {
+        <Dialog open=open on_close=on_close>
+            <DialogHeader title="Edit message" subtitle="Update your message." />
+            <DialogBody>
+                <Textarea value=body on_input=Callback::new(move |v| body.set(v)) rows=4 />
+            </DialogBody>
+            <DialogFooter>
+                <Button variant=ButtonVariant::Ghost on_click=cancel>"Cancel"</Button>
+                <Button variant=ButtonVariant::Primary on_click=submit disabled=Signal::derive(move || submitting.get())>
+                    {move || if submitting.get() { "Saving…" } else { "Save" }}
+                </Button>
+            </DialogFooter>
+        </Dialog>
+    }
+}
 
 #[component]
 pub fn MessageThread(
@@ -54,8 +274,7 @@ pub fn MessageThread(
         edit_body.set(body);
         edit_open.set(true);
     };
-    // Deleting asks for confirmation first; the WS echo (apply_server_frame)
-    // folds the delete back into messages, so no optimistic update here.
+    // WS echo folds the delete back into `messages`; no optimistic update
     let confirm_delete = RwSignal::new(None::<(ChannelId, MessageId)>);
     let do_delete = move |cid: ChannelId, mid: MessageId| confirm_delete.set(Some((cid, mid)));
     let run_delete = Callback::new(move |()| {
@@ -178,227 +397,5 @@ pub fn MessageThread(
             on_confirm=run_delete
             on_close=Callback::new(move |()| confirm_delete.set(None))
         />
-    }
-}
-
-/// Row and attachment classes, built once; row rendering repeats per message.
-struct RowClasses {
-    row: String,
-    bodywrap: String,
-    meta: String,
-    author: String,
-    time: String,
-    text: String,
-    deleted: String,
-    actions: String,
-    img: String,
-    file: String,
-}
-
-static ROW_CLS: LazyLock<RowClasses> = LazyLock::new(|| RowClasses {
-    row: theme::class(format!(
-        "display: flex; gap: {g}; padding: {py} {px}; border-radius: {r}; \
-         &:hover {{ background: {bh}; }}",
-        g = space::D3,
-        py = space::D2,
-        px = space::D4,
-        r = radius::SM,
-        bh = color::BG_SUBTLE,
-    )),
-    bodywrap: theme::class("min-width: 0; flex: 1;"),
-    meta: theme::class("display: flex; align-items: center; gap: 8px; margin-bottom: 2px;"),
-    author: theme::class(format!(
-        "font-family: {ff}; font-size: {fs}; font-weight: {fw}; color: {c};",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_SMALL,
-        fw = typography::WEIGHT_SEMIBOLD,
-        c = color::TEXT_STRONG,
-    )),
-    time: theme::class(format!(
-        "font-family: {ff}; font-size: {fs}; color: {c};",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_TINY,
-        c = color::TEXT_FAINT,
-    )),
-    text: theme::class(format!(
-        "font-family: {ff}; font-size: {fs}; color: {c}; line-height: 1.5; word-wrap: break-word; \
-         white-space: pre-wrap;",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_SMALL,
-        c = color::TEXT,
-    )),
-    deleted: theme::class(format!(
-        "font-family: {ff}; font-size: {fs}; color: {c}; font-style: italic;",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_SMALL,
-        c = color::TEXT_FAINT,
-    )),
-    actions: theme::class("margin-left: auto;"),
-    img: theme::class(format!(
-        "max-width: 320px; max-height: 240px; border-radius: {r}; border: 1px solid {b}; \
-         display: block;",
-        r = radius::SM,
-        b = color::BORDER,
-    )),
-    file: theme::class(format!(
-        "display: inline-flex; align-items: center; gap: 6px; font-family: {ff}; \
-         font-size: {fs}; color: {c}; text-decoration: none; &:hover {{ color: {a}; }}",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_SMALL,
-        c = color::TEXT_MUTED,
-        a = color::ACCENT,
-    )),
-});
-
-fn message_row(
-    m: &MessageDto,
-    channel: Option<ChannelId>,
-    me: Option<UserId>,
-    begin_edit: impl Fn(MessageId, String) + Copy + Send + Sync + 'static,
-    do_delete: impl Fn(ChannelId, MessageId) + Copy + Send + Sync + 'static,
-) -> AnyView {
-    let author = m.sender.full_name.clone();
-    let when = format::relative_time(m.created_at);
-    let deleted = m.deleted_at.is_some();
-    let edited = m.edited_at.is_some();
-    let is_mine = me.is_some() && me == Some(m.sender.id);
-    let mid = m.id;
-    let edit_seed = m.body.clone();
-    let body = m.body.clone();
-    let attachments = m.attachments.clone();
-
-    let cls = &*ROW_CLS;
-    let when_label = if edited && !deleted {
-        format!("{when} · edited")
-    } else {
-        when
-    };
-
-    // Edit/Delete only on your own, still-present messages; the server stays authority and failures surface as toasts.
-    let controls = match (is_mine && !deleted).then_some(channel).flatten() {
-        Some(cid) => {
-            let edit_cb = Callback::new(move |_| begin_edit(mid, edit_seed.clone()));
-            let delete_cb = Callback::new(move |_| do_delete(cid, mid));
-            view! {
-                <div class=cls.actions.clone()>
-                    <Cluster gap=Gap::Xs>
-                        <Button variant=ButtonVariant::Ghost size=ButtonSize::Sm on_click=edit_cb>"Edit"</Button>
-                        <Button variant=ButtonVariant::Destructive size=ButtonSize::Sm on_click=delete_cb>"Delete"</Button>
-                    </Cluster>
-                </div>
-            }
-            .into_any()
-        }
-        None => ().into_any(),
-    };
-
-    view! {
-        <div class=cls.row.clone()>
-            <Avatar name=author.clone() size=AvatarSize::Sm tone=format::tone_for(&author) />
-            <div class=cls.bodywrap.clone()>
-                <div class=cls.meta.clone()>
-                    <span class=cls.author.clone()>{author}</span>
-                    <span class=cls.time.clone()>{when_label}</span>
-                    {controls}
-                </div>
-                {if deleted {
-                    view! { <div class=cls.deleted.clone()>"message deleted"</div> }.into_any()
-                } else {
-                    view! { <div class=cls.text.clone()>{body}</div> }.into_any()
-                }}
-                {if deleted || attachments.is_empty() {
-                    ().into_any()
-                } else {
-                    attachment_views(attachments)
-                }}
-            </div>
-        </div>
-    }
-    .into_any()
-}
-
-/// Renders attachments: images inline, everything else as a paperclip file row; URLs are presigned per viewer.
-fn attachment_views(attachments: Vec<ChatAttachmentDto>) -> AnyView {
-    let views = attachments
-        .into_iter()
-        .map(|a| {
-            let href = a.download_url.clone();
-            if a.content_type.starts_with("image/") {
-                let img = ROW_CLS.img.clone();
-                let src = href.clone();
-                let alt = a.filename.clone();
-                view! {
-                    <a href=href target="_blank" rel="noopener">
-                        <img class=img src=src alt=alt />
-                    </a>
-                }
-                .into_any()
-            } else {
-                let file = ROW_CLS.file.clone();
-                let label = format!("{} ({})", a.filename, format::human_size(a.size_bytes));
-                view! {
-                    <a class=file href=href target="_blank" rel="noopener">
-                        <Icon name=IconName::Paperclip size=13 />
-                        {label}
-                    </a>
-                }
-                .into_any()
-            }
-        })
-        .collect_view();
-    view! { <Stack gap=Gap::Xs>{views}</Stack> }.into_any()
-}
-
-#[component]
-fn MessageEditDialog(
-    open: RwSignal<bool>,
-    #[prop(into)] channel: Signal<Option<ChannelId>>,
-    #[prop(into)] message: Signal<Option<MessageId>>,
-    body: RwSignal<String>,
-) -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let submitting = RwSignal::new(false);
-    let on_close = Callback::new(move |()| open.set(false));
-    let cancel = Callback::new(move |_| open.set(false));
-
-    let submit = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
-        let (Some(cid), Some(mid)) = (channel.get_untracked(), message.get_untracked()) else {
-            return;
-        };
-        let b = body.get_untracked();
-        if let Err(e) = chat::validate_message_body(&b) {
-            toast.error(e.to_string());
-            return;
-        }
-        submitting.set(true);
-        let req = EditMessageRequest { body: b };
-        task::spawn_local(async move {
-            match api::edit(cid, mid, &req).await {
-                Ok(_) => {
-                    toast.success("Message updated");
-                    open.set(false);
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            submitting.set(false);
-        });
-    });
-
-    view! {
-        <Dialog open=open on_close=on_close>
-            <DialogHeader title="Edit message" subtitle="Update your message." />
-            <DialogBody>
-                <Textarea value=body on_input=Callback::new(move |v| body.set(v)) rows=4 />
-            </DialogBody>
-            <DialogFooter>
-                <Button variant=ButtonVariant::Ghost on_click=cancel>"Cancel"</Button>
-                <Button variant=ButtonVariant::Primary on_click=submit disabled=Signal::derive(move || submitting.get())>
-                    {move || if submitting.get() { "Saving…" } else { "Save" }}
-                </Button>
-            </DialogFooter>
-        </Dialog>
     }
 }

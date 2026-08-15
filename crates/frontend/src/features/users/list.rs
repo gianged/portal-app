@@ -1,6 +1,6 @@
 //! The people directory: a searchable index of users with an HR create-user dialog.
 
-use leptos::{prelude::*, task};
+use leptos::prelude::*;
 use leptos_router::components::A;
 
 use shared::dto::user::{CreateUserRequest, SystemRole, UserDto};
@@ -23,69 +23,7 @@ use crate::theme::{self, color, space, typography};
 use crate::util::debounce;
 use crate::util::format;
 use crate::util::load::{self, Loadable};
-
-#[component]
-pub fn UsersIndex() -> impl IntoView {
-    let users: Loadable<Vec<UserDto>> = Loadable::new();
-    let reload = RwSignal::new(0u32);
-    let create_open = RwSignal::new(false);
-    let search = RwSignal::new(String::new());
-    let dq = debounce::debounced(search.into(), 300);
-
-    Effect::new(move |_| {
-        let _ = reload.get();
-        let term = dq.get().trim().to_owned();
-        load::load(users, api::list((!term.is_empty()).then_some(term)));
-    });
-
-    let open_create = Callback::new(move |_| create_open.set(true));
-    let created = Callback::new(move |()| reload.update(|n| *n += 1));
-    let search_wrap = theme::class("width: 220px;");
-
-    view! {
-        <Stack gap=Gap::Lg>
-            <TableWrap>
-                <TableToolbar>
-                    {ui::section_heading("People")}
-                    <Cluster gap=Gap::Sm>
-                        <div class=search_wrap>
-                            <Input value=search on_input=Callback::new(move |v| search.set(v)) placeholder="Search people…" />
-                        </div>
-                        <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=open_create>
-                            <Icon name=IconName::Plus size=14 /> "New user"
-                        </Button>
-                    </Cluster>
-                </TableToolbar>
-                {move || match users.get() {
-                    None => load::note("Loading people…"),
-                    Some(Err(e)) => load::load_error(&e),
-                    Some(Ok(list)) if list.is_empty() => view! {
-                        <EmptyState icon=IconName::Building title="No people yet" description="Provision the first account." />
-                    }.into_any(),
-                    Some(Ok(list)) => users_table(list),
-                }}
-            </TableWrap>
-            <CreateUserDialog open=create_open on_created=created />
-        </Stack>
-    }
-}
-
-fn users_table(items: Vec<UserDto>) -> AnyView {
-    view! {
-        <Table>
-            <thead>
-                <tr>
-                    <th>"Name"</th>
-                    <th>"Email"</th>
-                    <th>"Role"</th>
-                    <th>"Group"</th>
-                </tr>
-            </thead>
-            <tbody>{items.into_iter().map(|u| user_row(&u)).collect_view()}</tbody>
-        </Table>
-    }
-    .into_any()
-}
+use crate::util::mutate::{Invalidate, mutate};
 
 fn user_row(u: &UserDto) -> impl IntoView + use<> {
     let href = format!("/users/{}", u.id.0);
@@ -123,6 +61,23 @@ fn user_row(u: &UserDto) -> impl IntoView + use<> {
     }
 }
 
+fn users_table(items: Vec<UserDto>) -> AnyView {
+    view! {
+        <Table>
+            <thead>
+                <tr>
+                    <th>"Name"</th>
+                    <th>"Email"</th>
+                    <th>"Role"</th>
+                    <th>"Group"</th>
+                </tr>
+            </thead>
+            <tbody>{items.into_iter().map(|u| user_row(&u)).collect_view()}</tbody>
+        </Table>
+    }
+    .into_any()
+}
+
 #[component]
 fn CreateUserDialog(open: RwSignal<bool>, on_created: Callback<()>) -> impl IntoView {
     let toast = use_context::<ToastState>().expect("ToastState context");
@@ -146,9 +101,6 @@ fn CreateUserDialog(open: RwSignal<bool>, on_created: Callback<()>) -> impl Into
     });
 
     let submit = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
         let phone_val = phone.get_untracked();
         let req = CreateUserRequest {
             email: email.get_untracked(),
@@ -162,22 +114,20 @@ fn CreateUserDialog(open: RwSignal<bool>, on_created: Callback<()>) -> impl Into
             toast.error(e.to_string());
             return;
         }
-        submitting.set(true);
-        task::spawn_local(async move {
-            match api::create(&req).await {
-                Ok(_) => {
-                    toast.success("User created");
-                    email.set(String::new());
-                    password.set(String::new());
-                    full_name.set(String::new());
-                    phone.set(String::new());
-                    open.set(false);
-                    on_created.run(());
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            submitting.set(false);
-        });
+        mutate(
+            submitting,
+            toast,
+            async move { api::create(&req).await },
+            move |_| {
+                toast.success("User created");
+                email.set(String::new());
+                password.set(String::new());
+                full_name.set(String::new());
+                phone.set(String::new());
+                open.set(false);
+                on_created.run(());
+            },
+        );
     });
 
     view! {
@@ -223,5 +173,51 @@ fn CreateUserDialog(open: RwSignal<bool>, on_created: Callback<()>) -> impl Into
                 </Button>
             </DialogFooter>
         </Dialog>
+    }
+}
+
+#[component]
+pub fn UsersIndex() -> impl IntoView {
+    let users: Loadable<Vec<UserDto>> = Loadable::new();
+    let reload = Invalidate::new();
+    let create_open = RwSignal::new(false);
+    let search = RwSignal::new(String::new());
+    let dq = debounce::debounced(search.into(), 300);
+
+    Effect::new(move |_| {
+        let _ = reload.get();
+        let term = dq.get().trim().to_owned();
+        load::load(users, api::list((!term.is_empty()).then_some(term)));
+    });
+
+    let open_create = Callback::new(move |_| create_open.set(true));
+    let created = Callback::new(move |()| reload.bump());
+    let search_wrap = theme::class("width: 220px;");
+
+    view! {
+        <Stack gap=Gap::Lg>
+            <TableWrap>
+                <TableToolbar>
+                    {ui::section_heading("People")}
+                    <Cluster gap=Gap::Sm>
+                        <div class=search_wrap>
+                            <Input value=search on_input=Callback::new(move |v| search.set(v)) placeholder="Search people…" />
+                        </div>
+                        <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=open_create>
+                            <Icon name=IconName::Plus size=14 /> "New user"
+                        </Button>
+                    </Cluster>
+                </TableToolbar>
+                {move || match users.get() {
+                    None => load::note("Loading people…"),
+                    Some(Err(e)) => load::load_error(&e),
+                    Some(Ok(list)) if list.is_empty() => view! {
+                        <EmptyState icon=IconName::Building title="No people yet" description="Provision the first account." />
+                    }.into_any(),
+                    Some(Ok(list)) => users_table(list),
+                }}
+            </TableWrap>
+            <CreateUserDialog open=create_open on_created=created />
+        </Stack>
     }
 }

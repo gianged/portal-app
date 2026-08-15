@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use domain::{
     error::RepositoryError, ids::UserId, model::Message, ports::spool::Spool,
-    repository::ChatRepository,
+    repository::MessageRepository,
 };
 use tokio::{
     sync::{
@@ -46,7 +46,7 @@ impl Default for ChatIngestConfig {
 /// drains the channel, persists in batches, then fans out off the caller's task.
 pub struct ChatIngest {
     chat: Arc<ChatService>,
-    chats: Arc<dyn ChatRepository>,
+    chats: Arc<dyn MessageRepository>,
     events: Arc<EventBus>,
     // Failed batches spill here (durable) and replay on recovery, honouring the optimistic ack.
     spool: Option<Arc<dyn Spool>>,
@@ -62,7 +62,7 @@ impl ChatIngest {
     #[must_use]
     pub fn new(
         chat: Arc<ChatService>,
-        chats: Arc<dyn ChatRepository>,
+        chats: Arc<dyn MessageRepository>,
         events: Arc<EventBus>,
         spool: Option<Arc<dyn Spool>>,
         cfg: ChatIngestConfig,
@@ -94,96 +94,6 @@ impl ChatIngest {
             Ok(()) => Ok(message),
             Err(TrySendError::Full(_)) => Err(Error::Conflict(ConflictCode::ChatOverloaded)),
             Err(TrySendError::Closed(_)) => Err(Error::Conflict(ConflictCode::ChatUnavailable)),
-        }
-    }
-
-    /// Drains the buffer, persisting batches and fanning out each message. Runs
-    /// until every sender drops or `shutdown` fires, then flushes the tail. The
-    /// explicit `shutdown` is needed because `self` and live WebSocket tasks hold
-    /// senders, so they never all drop on their own.
-    #[tracing::instrument(skip_all)]
-    pub async fn run(
-        self: Arc<Self>,
-        mut rx: mpsc::Receiver<Message>,
-        mut shutdown: oneshot::Receiver<()>,
-    ) {
-        let mut buf: Vec<Message> = Vec::with_capacity(self.cfg.batch_size);
-        let mut ticker = time::interval(self.cfg.flush_interval);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                received = rx.recv() => {
-                    if let Some(message) = received {
-                        buf.push(message);
-                        if buf.len() >= self.cfg.batch_size {
-                            self.flush(&mut buf).await;
-                        }
-                    } else {
-                        // All senders dropped: drain the tail and exit.
-                        self.flush(&mut buf).await;
-                        break;
-                    }
-                }
-                _ = ticker.tick() => self.flush(&mut buf).await,
-                // Shutdown: stop accepting, sweep and flush the tail so optimistically-acked messages survive exit.
-                _ = &mut shutdown => {
-                    rx.close();
-                    while let Ok(message) = rx.try_recv() {
-                        buf.push(message);
-                        if buf.len() >= self.cfg.batch_size {
-                            self.flush(&mut buf).await;
-                        }
-                    }
-                    self.flush(&mut buf).await;
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Fans out a persisted batch off the WS task: a per-message broadcast pass then
-    /// the batch's notification jobs. On a persist failure the batch is spilled to
-    /// the durable spool (or dropped if none is configured), since optimistic ack
-    /// already told senders their posts succeeded.
-    async fn flush(&self, buf: &mut Vec<Message>) {
-        if buf.is_empty() {
-            return;
-        }
-        if let Err(e) = self.chats.save_messages(buf).await {
-            self.spill(&e, buf).await;
-            buf.clear();
-            return;
-        }
-
-        let events: Vec<DomainEvent> = buf
-            .drain(..)
-            .map(|message| DomainEvent::MessagePosted {
-                message_id: message.id,
-                channel_id: message.channel_id,
-                sender: message.sender_user_id,
-                mentions: message.mentions.clone(),
-                at: super::uuid_v7_created_at(message.id.0),
-                after: message,
-            })
-            .collect();
-
-        // Fan-out stays per-message and in publish order: Redis pub/sub preserves
-        // order, which subscribers rely on within a channel.
-        for event in &events {
-            if let Err(e) = self.events.broadcast(event).await {
-                tracing::warn!(error = %e, "chat ingest: broadcast failed");
-            }
-        }
-
-        // Notifications enqueued after fan-out so a slow job queue never stalls broadcast ordering; only mentions notify.
-        for event in &events {
-            let mentioned = matches!(
-                event,
-                DomainEvent::MessagePosted { mentions, .. } if !mentions.is_empty()
-            );
-            if mentioned {
-                self.events.enqueue_notification(event).await;
-            }
         }
     }
 
@@ -224,6 +134,95 @@ impl ChatIngest {
                 count = buf.len(),
                 "chat ingest: batch persist failed AND spool push failed, dropping"
             ),
+        }
+    }
+
+    /// Fans out a persisted batch off the WS task: a per-message broadcast pass then
+    /// the batch's notification jobs. On a persist failure the batch is spilled to
+    /// the durable spool (or dropped if none is configured), since optimistic ack
+    /// already told senders their posts succeeded.
+    async fn flush(&self, buf: &mut Vec<Message>) {
+        if buf.is_empty() {
+            return;
+        }
+        if let Err(e) = self.chats.save_messages(buf).await {
+            self.spill(&e, buf).await;
+            buf.clear();
+            return;
+        }
+
+        let events: Vec<DomainEvent> = buf
+            .drain(..)
+            .map(|message| DomainEvent::MessagePosted {
+                message_id: message.id,
+                channel_id: message.channel_id,
+                sender: message.sender_user_id,
+                mentions: message.mentions.clone(),
+                at: super::uuid_v7_created_at(message.id.0),
+                after: message,
+            })
+            .collect();
+
+        // per-message, in publish order: subscribers rely on ordering within a channel
+        for event in &events {
+            if let Err(e) = self.events.broadcast(event).await {
+                tracing::warn!(error = %e, "chat ingest: broadcast failed");
+            }
+        }
+
+        // after fan-out: a slow job queue must not stall broadcast ordering
+        for event in &events {
+            let mentioned = matches!(
+                event,
+                DomainEvent::MessagePosted { mentions, .. } if !mentions.is_empty()
+            );
+            if mentioned {
+                self.events.enqueue_notification(event).await;
+            }
+        }
+    }
+
+    /// Drains the buffer, persisting batches and fanning out each message. Runs
+    /// until every sender drops or `shutdown` fires, then flushes the tail. The
+    /// explicit `shutdown` is needed because `self` and live WebSocket tasks hold
+    /// senders, so they never all drop on their own.
+    #[tracing::instrument(skip_all)]
+    pub async fn run(
+        self: Arc<Self>,
+        mut rx: mpsc::Receiver<Message>,
+        mut shutdown: oneshot::Receiver<()>,
+    ) {
+        let mut buf: Vec<Message> = Vec::with_capacity(self.cfg.batch_size);
+        let mut ticker = time::interval(self.cfg.flush_interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                received = rx.recv() => {
+                    if let Some(message) = received {
+                        buf.push(message);
+                        if buf.len() >= self.cfg.batch_size {
+                            self.flush(&mut buf).await;
+                        }
+                    } else {
+                        // All senders dropped: drain the tail and exit.
+                        self.flush(&mut buf).await;
+                        break;
+                    }
+                }
+                _ = ticker.tick() => self.flush(&mut buf).await,
+                // optimistically-acked messages must survive exit
+                _ = &mut shutdown => {
+                    rx.close();
+                    while let Ok(message) = rx.try_recv() {
+                        buf.push(message);
+                        if buf.len() >= self.cfg.batch_size {
+                            self.flush(&mut buf).await;
+                        }
+                    }
+                    self.flush(&mut buf).await;
+                    break;
+                }
+            }
         }
     }
 }

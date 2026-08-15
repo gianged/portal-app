@@ -15,6 +15,7 @@ use crate::postgres::{
     mappers, outbox,
 };
 
+/// [`RequestRepository`] over `project.requests` and their attachments.
 pub struct PgRequestRepo {
     pool: PgPool,
 }

@@ -9,9 +9,15 @@ use std::str::FromStr;
 use stylist::Style;
 use stylist::ast::Sheet;
 
+/// Compiles a scoped stylesheet and returns its generated class name. Every
+/// primitive builds its styles through here.
+///
+/// # Panics
+/// Panics if `css` does not parse as stylist CSS. Call sites pass literals
+/// interpolated with design tokens, so a failure is a typo in the template, not
+/// runtime input; do not feed it a string a user supplied.
 #[must_use]
 pub fn class(css: impl AsRef<str>) -> String {
-    // CSS comes from static templates and theme constants we control, so a parse failure is a programmer bug.
     let sheet = Sheet::from_str(css.as_ref()).expect("CSS template is statically valid");
     Style::new(sheet)
         .expect("CSS template is statically valid")

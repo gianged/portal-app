@@ -2,6 +2,8 @@ use async_trait::async_trait;
 
 use crate::{error::RepositoryError, ids::UserId, model::User, repository::OutboxRecord};
 
+/// User identities and credentials. Deactivated users drop out of
+/// `list_active` but stay resolvable by id for historical records.
 #[async_trait]
 pub trait UserRepository: Send + Sync {
     async fn find_by_id(&self, id: UserId) -> Result<Option<User>, RepositoryError>;

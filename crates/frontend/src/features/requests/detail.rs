@@ -1,4 +1,5 @@
-//! Work-request detail: status-gated lifecycle actions, the assignee picker, and attachment upload, plus the comment thread and audit trail.
+//! Work-request detail: status-gated lifecycle actions, the assignee picker,
+//! and attachment upload, plus the comment thread and audit trail.
 
 use futures::{FutureExt, future::LocalBoxFuture};
 use leptos::{ev::MouseEvent, prelude::*, task};
@@ -25,6 +26,7 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, space, typography};
 use crate::util::format;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::mutate_versioned;
 
 /// What the signed-in viewer is to this request; drives which lifecycle
 /// actions render. The server stays authoritative.
@@ -60,198 +62,6 @@ fn action_future(
     }
 }
 
-#[component]
-pub fn RequestDetail(#[prop(into)] id: Signal<Option<RequestId>>) -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let auth = use_context::<AuthState>().expect("AuthState context");
-    let detail: Loadable<RequestDetailDto> = Loadable::new();
-    let reload = RwSignal::new(0u32);
-    let assign_open = RwSignal::new(false);
-    let assign_target = RwSignal::new(None::<UserId>);
-    let assign_busy = RwSignal::new(false);
-    let busy = RwSignal::new(false);
-    let file_ref: NodeRef<leptos::html::Input> = NodeRef::new();
-
-    Effect::new(move |_| {
-        let _ = reload.get();
-        if let Some(rid) = id.get() {
-            load::load(detail, api::get(rid));
-        }
-    });
-
-    // Run a lifecycle action: resolve the future, toast, re-fetch. One at a time.
-    let run = move |action: RequestAction| {
-        let Some(rid) = id.get_untracked() else {
-            return;
-        };
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        task::spawn_local(async move {
-            match action_future(action, rid).await {
-                Ok(_) => {
-                    toast.success("Request updated");
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        reload.update(|n| *n += 1);
-                    }
-                }
-            }
-            busy.set(false);
-        });
-    };
-
-    let confirm_assign = Callback::new(move |()| {
-        if assign_busy.get_untracked() {
-            return;
-        }
-        let Some(uid) = assign_target.get_untracked() else {
-            toast.error("Pick someone to assign.");
-            return;
-        };
-        let Some(rid) = id.get_untracked() else {
-            return;
-        };
-        assign_busy.set(true);
-        task::spawn_local(async move {
-            let req = AssignRequestRequest {
-                assignee_user_id: uid,
-            };
-            match api::assign(rid, &req).await {
-                Ok(_) => {
-                    toast.success("Request assigned");
-                    assign_open.set(false);
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        assign_open.set(false);
-                        reload.update(|n| *n += 1);
-                    }
-                }
-            }
-            assign_busy.set(false);
-        });
-    });
-
-    let upload = Callback::new(move |()| {
-        let Some(input) = file_ref.get() else { return };
-        let Some(files) = input.files() else { return };
-        let Some(file) = files.get(0) else {
-            toast.error("Choose a file first.");
-            return;
-        };
-        let Some(rid) = id.get_untracked() else {
-            return;
-        };
-        let form = FormData::new().expect("FormData is constructible in the browser");
-        let blob: &Blob = file.as_ref();
-        // append on a fresh FormData cannot fail
-        let _ = form.append_with_blob_and_filename("file", blob, &file.name());
-        task::spawn_local(async move {
-            match api::upload_attachment(rid, form).await {
-                Ok(_) => {
-                    toast.success("Attachment uploaded");
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => toast.error_from(&e),
-            }
-        });
-    });
-
-    let pick_file = Callback::new(move |_| {
-        if let Some(input) = file_ref.get() {
-            input.click();
-        }
-    });
-    let open_assign = Callback::new(move |_| assign_open.set(true));
-
-    view! {
-        <Stack gap=Gap::Lg>
-            {ui::back_link("/requests", "Back to requests")}
-            {move || match detail.get() {
-                None => load::note("Loading request…"),
-                Some(Err(e)) => load::load_error(&e),
-                Some(Ok(d)) => {
-                    let r = &d.request;
-                    let status = r.status;
-                    let priority = r.priority;
-                    let progress = r.progress;
-                    let title_v = ui::page_title(&r.title);
-                    let meta_v = meta_line(r);
-                    let desc_v = ui::desc_block(&r.description);
-                    let caps = auth.user.with_untracked(|u| ViewerCaps {
-                        is_creator: u.as_ref().map(|x| x.id) == Some(r.creator.id),
-                        is_assignee: u.as_ref().map(|x| x.id)
-                            == r.assignee.as_ref().map(|a| a.id),
-                        owner_lead: auth.leads_or_subleads(d.owner_group.id),
-                    });
-                    let actions_v = lifecycle_bar(status, caps, run, open_assign, busy.into());
-                    let attach_v = attachments_card(&d, pick_file, upload, file_ref);
-                    let progress_editor = if caps.is_assignee && status == RequestStatus::InProgress {
-                        if let Some(rid) = id.get_untracked() {
-                            let saving = RwSignal::new(false);
-                            let on_save = Callback::new(move |p: u8| {
-                                saving.set(true);
-                                task::spawn_local(async move {
-                                    match api::set_progress(rid, p).await {
-                                        Ok(_) => {
-                                            toast.success("Progress updated");
-                                            reload.update(|n| *n += 1);
-                                        }
-                                        Err(e) => {
-                                            if toast.error_or_conflict(&e) {
-                                                reload.update(|n| *n += 1);
-                                            }
-                                        }
-                                    }
-                                    saving.set(false);
-                                });
-                            });
-                            view! { <ProgressEditor initial=progress on_save=on_save saving=saving /> }.into_any()
-                        } else {
-                            ().into_any()
-                        }
-                    } else {
-                        ().into_any()
-                    };
-                    view! {
-                        <Stack gap=Gap::Lg>
-                            <Card>
-                                <Stack gap=Gap::Md>
-                                    <Cluster gap=Gap::Sm justify="space-between".to_string()>
-                                        {title_v}
-                                        <Cluster gap=Gap::Xs>
-                                            <Badge variant=format::request_status_variant(status)>{status.label()}</Badge>
-                                            <Badge variant=format::request_priority_variant(priority)>{priority.label()}</Badge>
-                                        </Cluster>
-                                    </Cluster>
-                                    {meta_v}
-                                    {ui::progress_row(progress)}
-                                    {desc_v}
-                                </Stack>
-                            </Card>
-                            {actions_v}
-                            {progress_editor}
-                            {attach_v}
-                        </Stack>
-                    }.into_any()
-                }
-            }}
-            <CommentThread target=Signal::derive(move || id.get().map(CommentTarget::Request)) />
-            <AuditTrailPanel
-                id=Signal::derive(move || id.get().map(|r| r.0))
-                kind=TrailKind::Request
-                refresh=reload
-            />
-            <AssignDialog open=assign_open target=assign_target on_confirm=confirm_assign busy=assign_busy />
-        </Stack>
-    }
-}
-
 fn lifecycle_bar(
     status: RequestStatus,
     caps: ViewerCaps,
@@ -279,9 +89,7 @@ fn lifecycle_bar(
             RequestAction::Cancel,
         )
     };
-    // Mirrors the server rules: submit = creator; assign = owner-group lead;
-    // start/review = assignee; approve/reject = creator or lead;
-    // cancel = creator, assignee, or lead.
+    // mirrors the server rules; client gate is UX only, server re-checks
     let can_cancel = caps.is_creator || caps.is_assignee || caps.owner_lead;
 
     let mut buttons: Vec<AnyView> = Vec::new();
@@ -463,4 +271,179 @@ fn meta_line(r: &RequestDto) -> AnyView {
         <div class=cls>{format!("Created by {creator} · {created} · Assignee: {assignee}")}</div>
     }
     .into_any()
+}
+
+#[component]
+pub fn RequestDetail(#[prop(into)] id: Signal<Option<RequestId>>) -> impl IntoView {
+    let toast = use_context::<ToastState>().expect("ToastState context");
+    let auth = use_context::<AuthState>().expect("AuthState context");
+    let detail: Loadable<RequestDetailDto> = Loadable::new();
+    let reload = RwSignal::new(0u32);
+    let assign_open = RwSignal::new(false);
+    let assign_target = RwSignal::new(None::<UserId>);
+    let assign_busy = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let file_ref: NodeRef<leptos::html::Input> = NodeRef::new();
+
+    Effect::new(move |_| {
+        let _ = reload.get();
+        if let Some(rid) = id.get() {
+            load::load(detail, api::get(rid));
+        }
+    });
+
+    let run = move |action: RequestAction| {
+        let Some(rid) = id.get_untracked() else {
+            return;
+        };
+        mutate_versioned(
+            busy,
+            toast,
+            action_future(action, rid),
+            move |_| {
+                toast.success("Request updated");
+                reload.update(|n| *n += 1);
+            },
+            move || reload.update(|n| *n += 1),
+        );
+    };
+
+    let confirm_assign = Callback::new(move |()| {
+        if assign_busy.get_untracked() {
+            return;
+        }
+        let Some(uid) = assign_target.get_untracked() else {
+            toast.error("Pick someone to assign.");
+            return;
+        };
+        let Some(rid) = id.get_untracked() else {
+            return;
+        };
+        let req = AssignRequestRequest {
+            assignee_user_id: uid,
+        };
+        mutate_versioned(
+            assign_busy,
+            toast,
+            async move { api::assign(rid, &req).await },
+            move |_| {
+                toast.success("Request assigned");
+                assign_open.set(false);
+                reload.update(|n| *n += 1);
+            },
+            move || {
+                assign_open.set(false);
+                reload.update(|n| *n += 1);
+            },
+        );
+    });
+
+    let upload = Callback::new(move |()| {
+        let Some(input) = file_ref.get() else { return };
+        let Some(files) = input.files() else { return };
+        let Some(file) = files.get(0) else {
+            toast.error("Choose a file first.");
+            return;
+        };
+        let Some(rid) = id.get_untracked() else {
+            return;
+        };
+        let form = FormData::new().expect("FormData is constructible in the browser");
+        let blob: &Blob = file.as_ref();
+        // append on a fresh FormData cannot fail
+        let _ = form.append_with_blob_and_filename("file", blob, &file.name());
+        task::spawn_local(async move {
+            match api::upload_attachment(rid, form).await {
+                Ok(_) => {
+                    toast.success("Attachment uploaded");
+                    reload.update(|n| *n += 1);
+                }
+                Err(e) => toast.error_from(&e),
+            }
+        });
+    });
+
+    let pick_file = Callback::new(move |_| {
+        if let Some(input) = file_ref.get() {
+            input.click();
+        }
+    });
+    let open_assign = Callback::new(move |_| assign_open.set(true));
+
+    view! {
+        <Stack gap=Gap::Lg>
+            {ui::back_link("/requests", "Back to requests")}
+            {move || match detail.get() {
+                None => load::note("Loading request…"),
+                Some(Err(e)) => load::load_error(&e),
+                Some(Ok(d)) => {
+                    let r = &d.request;
+                    let status = r.status;
+                    let priority = r.priority;
+                    let progress = r.progress;
+                    let title_v = ui::page_title(&r.title);
+                    let meta_v = meta_line(r);
+                    let desc_v = ui::desc_block(&r.description);
+                    let caps = auth.user.with_untracked(|u| ViewerCaps {
+                        is_creator: u.as_ref().map(|x| x.id) == Some(r.creator.id),
+                        is_assignee: u.as_ref().map(|x| x.id)
+                            == r.assignee.as_ref().map(|a| a.id),
+                        owner_lead: auth.leads_or_subleads(d.owner_group.id),
+                    });
+                    let actions_v = lifecycle_bar(status, caps, run, open_assign, busy.into());
+                    let attach_v = attachments_card(&d, pick_file, upload, file_ref);
+                    let progress_editor = if caps.is_assignee && status == RequestStatus::InProgress {
+                        if let Some(rid) = id.get_untracked() {
+                            let saving = RwSignal::new(false);
+                            let on_save = Callback::new(move |p: u8| {
+                                mutate_versioned(
+                                    saving,
+                                    toast,
+                                    api::set_progress(rid, p),
+                                    move |_| {
+                                        toast.success("Progress updated");
+                                        reload.update(|n| *n += 1);
+                                    },
+                                    move || reload.update(|n| *n += 1),
+                                );
+                            });
+                            view! { <ProgressEditor initial=progress on_save=on_save saving=saving /> }.into_any()
+                        } else {
+                            ().into_any()
+                        }
+                    } else {
+                        ().into_any()
+                    };
+                    view! {
+                        <Stack gap=Gap::Lg>
+                            <Card>
+                                <Stack gap=Gap::Md>
+                                    <Cluster gap=Gap::Sm justify="space-between".to_string()>
+                                        {title_v}
+                                        <Cluster gap=Gap::Xs>
+                                            <Badge variant=format::request_status_variant(status)>{status.label()}</Badge>
+                                            <Badge variant=format::request_priority_variant(priority)>{priority.label()}</Badge>
+                                        </Cluster>
+                                    </Cluster>
+                                    {meta_v}
+                                    {ui::progress_row(progress)}
+                                    {desc_v}
+                                </Stack>
+                            </Card>
+                            {actions_v}
+                            {progress_editor}
+                            {attach_v}
+                        </Stack>
+                    }.into_any()
+                }
+            }}
+            <CommentThread target=Signal::derive(move || id.get().map(CommentTarget::Request)) />
+            <AuditTrailPanel
+                id=Signal::derive(move || id.get().map(|r| r.0))
+                kind=TrailKind::Request
+                refresh=reload
+            />
+            <AssignDialog open=assign_open target=assign_target on_confirm=confirm_assign busy=assign_busy />
+        </Stack>
+    }
 }

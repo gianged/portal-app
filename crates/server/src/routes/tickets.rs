@@ -31,27 +31,6 @@ use crate::{
     },
 };
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/tickets", routing::post(raise).get(list))
-        .route("/tickets/{id}", routing::get(get_one))
-        .route("/tickets/{id}/triage", routing::post(triage))
-        .route("/tickets/{id}/assign", routing::post(assign))
-        .route("/tickets/{id}/start", routing::post(start))
-        .route("/tickets/{id}/resolve", routing::post(resolve_ticket))
-        .route("/tickets/{id}/reject", routing::post(reject))
-        .route("/tickets/{id}/close", routing::post(close))
-        .route("/tickets/{id}/reopen", routing::post(reopen))
-        .route(
-            "/tickets/{id}/comments",
-            routing::get(list_comments).post(add_comment),
-        )
-        .route(
-            "/tickets/{id}/comments/{comment_id}",
-            routing::patch(edit_comment).delete(delete_comment),
-        )
-}
-
 fn entity(id: wire::TicketId) -> CommentEntity {
     CommentEntity::Ticket {
         ticket_id: TicketId(id.0),
@@ -124,6 +103,35 @@ struct ListQuery {
     limit: Option<u32>,
     /// Substring search on the ticket title.
     q: Option<String>,
+}
+
+/// Resolves one ticket's requester + assignee summaries.
+async fn single(state: &AppState, ticket: &Ticket) -> Result<TicketDto, AppError> {
+    let requester =
+        resolve::user_summary(&state.user, &state.group, ticket.requester_user_id).await?;
+    let assignee =
+        resolve::opt_user_summary(&state.user, &state.group, ticket.assignee_user_id).await?;
+    Ok(dto::ticket_dto(ticket, requester, assignee))
+}
+
+/// Resolves a batch of tickets, deduplicating user lookups.
+async fn many(state: &AppState, tickets: Vec<Ticket>) -> Result<Vec<TicketDto>, AppError> {
+    let mut ids: Vec<UserId> = Vec::with_capacity(tickets.len() * 2);
+    for t in &tickets {
+        ids.push(t.requester_user_id);
+        if let Some(assignee) = t.assignee_user_id {
+            ids.push(assignee);
+        }
+    }
+    let users = resolve::user_map(&state.user, &state.group, ids).await?;
+    Ok(tickets
+        .iter()
+        .map(|t| {
+            let requester = resolve::summary_from(&users, t.requester_user_id);
+            let assignee = t.assignee_user_id.map(|a| resolve::summary_from(&users, a));
+            dto::ticket_dto(t, requester, assignee)
+        })
+        .collect())
 }
 
 async fn raise(
@@ -257,31 +265,23 @@ async fn reopen(
     Ok(Json(single(&state, &ticket).await?))
 }
 
-/// Resolves one ticket's requester + assignee summaries.
-async fn single(state: &AppState, ticket: &Ticket) -> Result<TicketDto, AppError> {
-    let requester =
-        resolve::user_summary(&state.user, &state.group, ticket.requester_user_id).await?;
-    let assignee =
-        resolve::opt_user_summary(&state.user, &state.group, ticket.assignee_user_id).await?;
-    Ok(dto::ticket_dto(ticket, requester, assignee))
-}
-
-/// Resolves a batch of tickets, deduplicating user lookups.
-async fn many(state: &AppState, tickets: Vec<Ticket>) -> Result<Vec<TicketDto>, AppError> {
-    let mut ids: Vec<UserId> = Vec::with_capacity(tickets.len() * 2);
-    for t in &tickets {
-        ids.push(t.requester_user_id);
-        if let Some(assignee) = t.assignee_user_id {
-            ids.push(assignee);
-        }
-    }
-    let users = resolve::user_map(&state.user, &state.group, ids).await?;
-    Ok(tickets
-        .iter()
-        .map(|t| {
-            let requester = resolve::summary_from(&users, t.requester_user_id);
-            let assignee = t.assignee_user_id.map(|a| resolve::summary_from(&users, a));
-            dto::ticket_dto(t, requester, assignee)
-        })
-        .collect())
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/tickets", routing::post(raise).get(list))
+        .route("/tickets/{id}", routing::get(get_one))
+        .route("/tickets/{id}/triage", routing::post(triage))
+        .route("/tickets/{id}/assign", routing::post(assign))
+        .route("/tickets/{id}/start", routing::post(start))
+        .route("/tickets/{id}/resolve", routing::post(resolve_ticket))
+        .route("/tickets/{id}/reject", routing::post(reject))
+        .route("/tickets/{id}/close", routing::post(close))
+        .route("/tickets/{id}/reopen", routing::post(reopen))
+        .route(
+            "/tickets/{id}/comments",
+            routing::get(list_comments).post(add_comment),
+        )
+        .route(
+            "/tickets/{id}/comments/{comment_id}",
+            routing::patch(edit_comment).delete(delete_comment),
+        )
 }

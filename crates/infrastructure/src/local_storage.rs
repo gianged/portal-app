@@ -99,8 +99,7 @@ impl FileStorage for LocalStorage {
                 .await
                 .map_err(|e| StorageError::Backend(e.to_string()))?;
         }
-        // Write-then-rename so a crash or full disk never leaves a truncated
-        // object visible at the final key.
+        // write-then-rename: crash or full disk must not expose a truncated object
         let tmp = path.with_extension(format!("tmp-{}", Uuid::now_v7().simple()));
         fs::write(&tmp, bytes)
             .await
@@ -139,13 +138,12 @@ impl FileStorage for LocalStorage {
         ttl: Duration,
         user: UserId,
     ) -> Result<String, StorageError> {
-        // Validate the key, then emit a signed URL bound to key, expiry, and viewer.
+        // resolve for validation only
         self.resolve(key)?;
         let (exp, sig) = self
             .signer
             .sign_for(key, user, ttl, OffsetDateTime::now_utc());
-        // Filenames may contain `?`, `#`, `%`, etc.; the signature covers the
-        // raw key, which the route sees again after axum percent-decodes.
+        // signature covers the raw key; route sees it again after axum percent-decodes
         let encoded = key
             .split('/')
             .map(|seg| percent_encoding::utf8_percent_encode(seg, PATH_SEGMENT).to_string())

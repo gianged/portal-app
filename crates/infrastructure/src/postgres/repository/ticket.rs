@@ -15,6 +15,7 @@ use crate::postgres::{
     mappers, outbox,
 };
 
+/// [`TicketRepository`] over `ticket.tickets`.
 pub struct PgTicketRepo {
     pool: PgPool,
 }
@@ -101,7 +102,7 @@ impl TicketRepository for PgTicketRepo {
         limit: u32,
         q: Option<&str>,
     ) -> Result<Vec<Ticket>, RepositoryError> {
-        // Matches idx_tickets_status_priority_open; NULLS LAST sinks un-triaged tickets, created_at breaks ties.
+        // matches idx_tickets_status_priority_open; NULLS LAST sinks un-triaged
         let pattern: Option<String> = q.map(mappers::like_pattern);
         let rows = sqlx::query_as!(
             TicketRow,

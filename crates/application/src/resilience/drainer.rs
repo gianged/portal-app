@@ -6,7 +6,7 @@ use domain::{
     health::HealthStatus,
     model::Message,
     ports::spool::{Spool, SpoolId},
-    repository::ChatRepository,
+    repository::MessageRepository,
 };
 
 use super::{backoff::Backoff, circuit::CircuitBreaker};
@@ -43,7 +43,7 @@ impl Default for DrainerConfig {
 #[derive(Clone)]
 pub struct Drainer {
     spool: Arc<dyn Spool>,
-    chats: Arc<dyn ChatRepository>,
+    chats: Arc<dyn MessageRepository>,
     breaker: Arc<CircuitBreaker>,
     cfg: DrainerConfig,
 }
@@ -52,7 +52,7 @@ impl Drainer {
     #[must_use]
     pub fn new(
         spool: Arc<dyn Spool>,
-        chats: Arc<dyn ChatRepository>,
+        chats: Arc<dyn MessageRepository>,
         breaker: Arc<CircuitBreaker>,
         cfg: DrainerConfig,
     ) -> Self {
@@ -66,8 +66,7 @@ impl Drainer {
 
     /// Drain-replay-ack loop. Runs forever; spawn under `supervise`.
     pub async fn run(self) {
-        // Jittered inter-cycle pause used only while a full backlog remains, so a
-        // large spool replays as a paced stream rather than a single flood.
+        // paced stream instead of a single flood while a full backlog remains
         let mut pace = Backoff::new(Duration::from_millis(5), Duration::from_millis(100));
         loop {
             let batch = match self.breaker.status() {
@@ -92,8 +91,7 @@ impl Drainer {
                 continue;
             }
 
-            // Replay the contiguous head prefix; stop at the first replay failure
-            // so the rest stays spooled and ordering is preserved.
+            // stop at first failure: rest stays spooled, ordering preserved
             let mut acked: Vec<SpoolId> = Vec::new();
             let mut failed = false;
             for entry in &entries {
@@ -111,8 +109,7 @@ impl Drainer {
                         }
                     },
                     Err(e) => {
-                        // Undecodable entry can never replay; drop it so it can't
-                        // wedge the head of the backlog forever.
+                        // undecodable never replays; drop so it cannot wedge the head
                         tracing::error!(error = %e, "chat drainer: dropping undecodable spool entry");
                         acked.push(entry.id);
                     }

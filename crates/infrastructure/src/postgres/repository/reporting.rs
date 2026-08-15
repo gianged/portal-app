@@ -19,6 +19,9 @@ use crate::postgres::{
     mappers,
 };
 
+/// Serves two ports: [`ReportStatsRepository`] (the aggregate reads behind the
+/// monthly and yearly reports) and [`ReportArchiveRepository`] (the rendered
+/// PDF metadata). One struct because both read the same tables.
 pub struct PgReportingRepo {
     pool: PgPool,
 }
@@ -41,9 +44,7 @@ fn pct(v: f64) -> u8 {
     v.clamp(0.0, 100.0).round() as u8
 }
 
-// -----------------------------------------------------------------------------
-// Aggregate read-models
-// -----------------------------------------------------------------------------
+// aggregate read-models
 
 struct ProjectStatsRow {
     group_id: Uuid,
@@ -516,8 +517,7 @@ impl ReportStatsRepository for PgReportingRepo {
         )
         .fetch_one(&self.pool);
 
-        // Requests assigned to the user: completed in the period vs still open,
-        // plus the average progress over active (non-terminal) requests.
+        // requests assigned to the user; progress averaged over non-terminal ones only
         let requests_q = sqlx::query!(
             r#"SELECT
                  COUNT(*) FILTER (

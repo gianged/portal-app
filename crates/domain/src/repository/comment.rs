@@ -7,9 +7,11 @@ use crate::{
     repository::OutboxRecord,
 };
 
+/// Comments on requests and tickets; the parent entity picks the schema.
 #[async_trait]
 pub trait CommentRepository: Send + Sync {
-    /// The comment scoped to its parent; a matching id under a different entity reads as `None`.
+    /// The comment scoped to its parent; a matching id under a different
+    /// entity reads as `None`.
     async fn find_by_id(
         &self,
         entity: CommentEntity,
@@ -30,8 +32,6 @@ pub trait CommentRepository: Send + Sync {
     async fn save(&self, comment: &Comment, outbox: &[OutboxRecord])
     -> Result<(), RepositoryError>;
 
-    /// `outbox` rows commit in the same transaction as the entity write, so an
-    /// audited event cannot be lost between commit and projection.
     async fn delete(
         &self,
         entity: CommentEntity,

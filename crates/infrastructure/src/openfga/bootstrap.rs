@@ -9,39 +9,57 @@ use domain::error::AuthzError;
 
 use super::client::OpenFgaConfig;
 
-/// Resolves an [`OpenFgaConfig`] at startup: finds or creates the named store,
-/// then resolves the latest authorization-model id, uploading `model_json` if absent.
-pub async fn resolve_config(
-    endpoint: &str,
-    store_name: &str,
-    model_json: &str,
-    bearer_token: Option<String>,
-) -> Result<OpenFgaConfig, AuthzError> {
-    let endpoint = endpoint.trim_end_matches('/').to_string();
-    // Bounded like every other backend client so a stalled OpenFGA cannot hang boot.
-    let http = Client::builder()
-        .tls_backend_rustls()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(10))
-        .build()
+async fn parse<T>(resp: reqwest::Response, url: &str) -> Result<T, AuthzError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let status = resp.status();
+    if status.is_success() {
+        resp.json::<T>()
+            .await
+            .map_err(|e| AuthzError::Backend(e.to_string()))
+    } else {
+        let detail = resp.text().await.unwrap_or_default();
+        Err(AuthzError::Backend(format!(
+            "openfga {url} returned {status}: {detail}"
+        )))
+    }
+}
+
+async fn get_json<T>(http: &Client, url: String, bearer: Option<&str>) -> Result<T, AuthzError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let mut req = http.get(&url);
+    if let Some(token) = bearer {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
+        .send()
+        .await
         .map_err(|e| AuthzError::Backend(e.to_string()))?;
+    parse(resp, &url).await
+}
 
-    let store_id = ensure_store(&http, &endpoint, store_name, bearer_token.as_deref()).await?;
-    let authorization_model_id = ensure_model(
-        &http,
-        &endpoint,
-        &store_id,
-        model_json,
-        bearer_token.as_deref(),
-    )
-    .await?;
-
-    Ok(OpenFgaConfig {
-        endpoint,
-        store_id,
-        authorization_model_id,
-        bearer_token,
-    })
+async fn post_json<B, T>(
+    http: &Client,
+    url: String,
+    body: &B,
+    bearer: Option<&str>,
+) -> Result<T, AuthzError>
+where
+    B: serde::Serialize + ?Sized,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut req = http.post(&url).json(body);
+    if let Some(token) = bearer {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| AuthzError::Backend(e.to_string()))?;
+    parse(resp, &url).await
 }
 
 /// Returns the id of the store named `name`, creating it if absent. Walks every
@@ -102,57 +120,39 @@ async fn ensure_model(
     Ok(created.authorization_model_id)
 }
 
-async fn get_json<T>(http: &Client, url: String, bearer: Option<&str>) -> Result<T, AuthzError>
-where
-    T: for<'de> Deserialize<'de>,
-{
-    let mut req = http.get(&url);
-    if let Some(token) = bearer {
-        req = req.bearer_auth(token);
-    }
-    let resp = req
-        .send()
-        .await
+/// Resolves an [`OpenFgaConfig`] at startup: finds or creates the named store,
+/// then resolves the latest authorization-model id, uploading `model_json` if absent.
+pub async fn resolve_config(
+    endpoint: &str,
+    store_name: &str,
+    model_json: &str,
+    bearer_token: Option<String>,
+) -> Result<OpenFgaConfig, AuthzError> {
+    let endpoint = endpoint.trim_end_matches('/').to_string();
+    // Bounded like every other backend client so a stalled OpenFGA cannot hang boot.
+    let http = Client::builder()
+        .tls_backend_rustls()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(10))
+        .build()
         .map_err(|e| AuthzError::Backend(e.to_string()))?;
-    parse(resp, &url).await
-}
 
-async fn post_json<B, T>(
-    http: &Client,
-    url: String,
-    body: &B,
-    bearer: Option<&str>,
-) -> Result<T, AuthzError>
-where
-    B: serde::Serialize + ?Sized,
-    T: for<'de> Deserialize<'de>,
-{
-    let mut req = http.post(&url).json(body);
-    if let Some(token) = bearer {
-        req = req.bearer_auth(token);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| AuthzError::Backend(e.to_string()))?;
-    parse(resp, &url).await
-}
+    let store_id = ensure_store(&http, &endpoint, store_name, bearer_token.as_deref()).await?;
+    let authorization_model_id = ensure_model(
+        &http,
+        &endpoint,
+        &store_id,
+        model_json,
+        bearer_token.as_deref(),
+    )
+    .await?;
 
-async fn parse<T>(resp: reqwest::Response, url: &str) -> Result<T, AuthzError>
-where
-    T: for<'de> Deserialize<'de>,
-{
-    let status = resp.status();
-    if status.is_success() {
-        resp.json::<T>()
-            .await
-            .map_err(|e| AuthzError::Backend(e.to_string()))
-    } else {
-        let detail = resp.text().await.unwrap_or_default();
-        Err(AuthzError::Backend(format!(
-            "openfga {url} returned {status}: {detail}"
-        )))
-    }
+    Ok(OpenFgaConfig {
+        endpoint,
+        store_id,
+        authorization_model_id,
+        bearer_token,
+    })
 }
 
 #[derive(Deserialize)]

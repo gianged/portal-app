@@ -18,6 +18,92 @@ use crate::state::auth::AuthState;
 use crate::theme;
 use crate::util::load::{self, Loadable};
 
+fn staff_view(data: &StaffMonthlyReportDto) -> AnyView {
+    let hours = vec![
+        ("Request work".to_owned(), data.hours_request_work),
+        ("Learning".to_owned(), data.hours_learning),
+        ("Other".to_owned(), data.hours_other),
+    ];
+    let leave = data.leave_days_by_kind.clone();
+    let progress = data.avg_request_progress;
+    let flex_delta = format!("{:+.1}h", data.flex_month_delta);
+    // The view's child closures must own their data, so read every field up front.
+    let days_reported = data.days_reported.to_string();
+    let hours_request = format!("{:.1}", data.hours_request_work);
+    let hours_learning = format!("{:.1}", data.hours_learning);
+    let hours_other = format!("{:.1}", data.hours_other);
+    let work_pct = format!("{}%", data.work_percentage);
+    let overtime = format!("{:.1}", data.overtime_hours);
+    let flex_days = data.flex_days.to_string();
+    let balance_remaining = format!("{:.1} d", data.balance_remaining);
+    let balance_expiring = format!("{:.1} d", data.balance_expiring_soon);
+    let requests_completed = data.requests_completed.to_string();
+    let requests_open = data.requests_open.to_string();
+
+    view! {
+        <Stack gap=Gap::Lg>
+            <Card>
+                <Stack gap=Gap::Md>
+                    {section_title("Hours by category")}
+                    <Cluster gap=Gap::Xl>
+                        {metric("Days reported", days_reported)}
+                        {metric("Request work (h)", hours_request)}
+                        {metric("Learning (h)", hours_learning)}
+                        {metric("Other (h)", hours_other)}
+                    </Cluster>
+                    <BarChart data=hours height=160 />
+                </Stack>
+            </Card>
+
+            <Card>
+                <Stack gap=Gap::Md>
+                    {section_title("Attendance")}
+                    <Cluster gap=Gap::Xl>
+                        {metric("Work %", work_pct)}
+                        {metric("Overtime (h)", overtime)}
+                        {metric("Flex days", flex_days)}
+                        {metric("Flex delta", flex_delta)}
+                    </Cluster>
+                    {(!leave.is_empty())
+                        .then(|| {
+                            view! {
+                                <Cluster gap=Gap::Xl>
+                                    {leave
+                                        .into_iter()
+                                        .map(|l| metric(l.kind.label(), format!("{:.1} d", l.days)))
+                                        .collect_view()}
+                                </Cluster>
+                            }
+                        })}
+                </Stack>
+            </Card>
+
+            <Card>
+                <Stack gap=Gap::Md>
+                    {section_title("Leave balance")}
+                    <Cluster gap=Gap::Xl>
+                        {metric("Remaining", balance_remaining)}
+                        {metric("Expiring soon", balance_expiring)}
+                    </Cluster>
+                </Stack>
+            </Card>
+
+            <Card>
+                <Stack gap=Gap::Md>
+                    {section_title("Requests")}
+                    <Cluster gap=Gap::Xl>
+                        {metric("Completed", requests_completed)}
+                        {metric("Open", requests_open)}
+                        {metric("Avg progress", format!("{progress}%"))}
+                    </Cluster>
+                    <ProgressBar value=Signal::derive(move || progress) />
+                </Stack>
+            </Card>
+        </Stack>
+    }
+    .into_any()
+}
+
 #[component]
 pub fn StaffMonthlyTab() -> impl IntoView {
     let auth = use_context::<AuthState>().expect("AuthState context");
@@ -121,90 +207,4 @@ pub fn StaffMonthlyTab() -> impl IntoView {
             }}
         </Stack>
     }
-}
-
-fn staff_view(data: &StaffMonthlyReportDto) -> AnyView {
-    let hours = vec![
-        ("Request work".to_owned(), data.hours_request_work),
-        ("Learning".to_owned(), data.hours_learning),
-        ("Other".to_owned(), data.hours_other),
-    ];
-    let leave = data.leave_days_by_kind.clone();
-    let progress = data.avg_request_progress;
-    let flex_delta = format!("{:+.1}h", data.flex_month_delta);
-    // The view's child closures must own their data, so read every field up front.
-    let days_reported = data.days_reported.to_string();
-    let hours_request = format!("{:.1}", data.hours_request_work);
-    let hours_learning = format!("{:.1}", data.hours_learning);
-    let hours_other = format!("{:.1}", data.hours_other);
-    let work_pct = format!("{}%", data.work_percentage);
-    let overtime = format!("{:.1}", data.overtime_hours);
-    let flex_days = data.flex_days.to_string();
-    let balance_remaining = format!("{:.1} d", data.balance_remaining);
-    let balance_expiring = format!("{:.1} d", data.balance_expiring_soon);
-    let requests_completed = data.requests_completed.to_string();
-    let requests_open = data.requests_open.to_string();
-
-    view! {
-        <Stack gap=Gap::Lg>
-            <Card>
-                <Stack gap=Gap::Md>
-                    {section_title("Hours by category")}
-                    <Cluster gap=Gap::Xl>
-                        {metric("Days reported", days_reported)}
-                        {metric("Request work (h)", hours_request)}
-                        {metric("Learning (h)", hours_learning)}
-                        {metric("Other (h)", hours_other)}
-                    </Cluster>
-                    <BarChart data=hours height=160 />
-                </Stack>
-            </Card>
-
-            <Card>
-                <Stack gap=Gap::Md>
-                    {section_title("Attendance")}
-                    <Cluster gap=Gap::Xl>
-                        {metric("Work %", work_pct)}
-                        {metric("Overtime (h)", overtime)}
-                        {metric("Flex days", flex_days)}
-                        {metric("Flex delta", flex_delta)}
-                    </Cluster>
-                    {(!leave.is_empty())
-                        .then(|| {
-                            view! {
-                                <Cluster gap=Gap::Xl>
-                                    {leave
-                                        .into_iter()
-                                        .map(|l| metric(l.kind.label(), format!("{:.1} d", l.days)))
-                                        .collect_view()}
-                                </Cluster>
-                            }
-                        })}
-                </Stack>
-            </Card>
-
-            <Card>
-                <Stack gap=Gap::Md>
-                    {section_title("Leave balance")}
-                    <Cluster gap=Gap::Xl>
-                        {metric("Remaining", balance_remaining)}
-                        {metric("Expiring soon", balance_expiring)}
-                    </Cluster>
-                </Stack>
-            </Card>
-
-            <Card>
-                <Stack gap=Gap::Md>
-                    {section_title("Requests")}
-                    <Cluster gap=Gap::Xl>
-                        {metric("Completed", requests_completed)}
-                        {metric("Open", requests_open)}
-                        {metric("Avg progress", format!("{progress}%"))}
-                    </Cluster>
-                    <ProgressBar value=Signal::derive(move || progress) />
-                </Stack>
-            </Card>
-        </Stack>
-    }
-    .into_any()
 }

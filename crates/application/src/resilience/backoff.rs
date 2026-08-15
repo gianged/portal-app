@@ -44,21 +44,6 @@ impl Backoff {
         }
     }
 
-    /// Next delay, growing the ceiling toward `cap`. Advances internal state.
-    pub fn next_delay(&mut self) -> Duration {
-        let ceiling = self.current.saturating_mul(3).min(self.cap).max(self.base);
-        let span = ceiling.saturating_sub(self.base);
-        let picked = self.base + self.rand_span(span);
-        self.current = picked.min(self.cap).max(self.base);
-        self.current
-    }
-
-    /// Reset the ceiling to `base`, called after a run stays up past the
-    /// stable-threshold so a later failure restarts the ramp from the floor.
-    pub fn reset(&mut self) {
-        self.current = self.base;
-    }
-
     /// Uniform-ish offset in `[0, span)` via xorshift64*; small `span` only.
     fn rand_span(&mut self, span: Duration) -> Duration {
         let nanos = u64::try_from(span.as_nanos()).unwrap_or(u64::MAX);
@@ -73,6 +58,21 @@ impl Backoff {
         self.rng = x;
         let r = x.wrapping_mul(XORSHIFT_MULTIPLIER);
         Duration::from_nanos(r % nanos)
+    }
+
+    /// Next delay, growing the ceiling toward `cap`. Advances internal state.
+    pub fn next_delay(&mut self) -> Duration {
+        let ceiling = self.current.saturating_mul(3).min(self.cap).max(self.base);
+        let span = ceiling.saturating_sub(self.base);
+        let picked = self.base + self.rand_span(span);
+        self.current = picked.min(self.cap).max(self.base);
+        self.current
+    }
+
+    /// Reset the ceiling to `base`, called after a run stays up past the
+    /// stable-threshold so a later failure restarts the ramp from the floor.
+    pub fn reset(&mut self) {
+        self.current = self.base;
     }
 }
 

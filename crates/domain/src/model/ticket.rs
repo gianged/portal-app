@@ -25,6 +25,11 @@ pub struct Ticket {
     pub updated_at: OffsetDateTime,
 }
 
+/// Lifecycle of an IT ticket:
+/// `Open -> Triaged -> Assigned -> InProgress -> Resolved -> Closed`.
+/// The requester can reject a resolution (`Resolved -> InProgress`) or reopen a
+/// closed ticket within [`Ticket::REOPEN_WINDOW`]; `Reopened` re-enters at
+/// triage. There is no cancelled state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TicketStatus {
@@ -37,6 +42,8 @@ pub enum TicketStatus {
     Reopened,
 }
 
+/// IT-set urgency, assigned at triage. `Urgent` is the only value that
+/// notifies the whole IT group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TicketPriority {
@@ -46,6 +53,8 @@ pub enum TicketPriority {
     Urgent,
 }
 
+/// Requester-declared kind, for routing and reporting; does not affect the
+/// lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TicketCategory {
@@ -68,6 +77,7 @@ impl TicketStatus {
         }
     }
 
+    /// Legal from `Open` or `Reopened`.
     pub const fn try_triage(self) -> Result<Self, TransitionError> {
         match self {
             Self::Open | Self::Reopened => Ok(Self::Triaged),
@@ -77,6 +87,7 @@ impl TicketStatus {
         }
     }
 
+    /// Legal from `Triaged` only.
     pub const fn try_assign(self) -> Result<Self, TransitionError> {
         match self {
             Self::Triaged => Ok(Self::Assigned),
@@ -89,6 +100,7 @@ impl TicketStatus {
         }
     }
 
+    /// Legal from `Assigned` only.
     pub const fn try_start(self) -> Result<Self, TransitionError> {
         match self {
             Self::Assigned => Ok(Self::InProgress),
@@ -101,6 +113,7 @@ impl TicketStatus {
         }
     }
 
+    /// Legal from `InProgress` only.
     pub const fn try_resolve(self) -> Result<Self, TransitionError> {
         match self {
             Self::InProgress => Ok(Self::Resolved),
@@ -113,6 +126,7 @@ impl TicketStatus {
         }
     }
 
+    /// Legal from `Resolved` only; the auto-close sweep uses the same path.
     pub const fn try_close(self) -> Result<Self, TransitionError> {
         match self {
             Self::Resolved => Ok(Self::Closed),
@@ -139,6 +153,8 @@ impl TicketStatus {
     }
 
     /// Status-only check; the reopen window is enforced by [`Ticket::reopen`].
+    /// Legal from `Closed` only. The reopen window is enforced by
+    /// [`Ticket::reopen`], not here.
     pub const fn try_reopen(self) -> Result<Self, TransitionError> {
         match self {
             Self::Closed => Ok(Self::Reopened),
@@ -173,6 +189,8 @@ impl Ticket {
         Ok(())
     }
 
+    /// Sets the IT assignee alongside the transition; the schema requires one
+    /// past `Triaged`.
     pub fn assign(&mut self, assignee: UserId, now: OffsetDateTime) -> Result<(), TransitionError> {
         self.status = self.status.try_assign()?;
         self.assignee_user_id = Some(assignee);
@@ -186,6 +204,7 @@ impl Ticket {
         Ok(())
     }
 
+    /// Stamps `resolved_at`; a rejected resolution leaves the stamp in place.
     pub fn resolve(&mut self, now: OffsetDateTime) -> Result<(), TransitionError> {
         self.status = self.status.try_resolve()?;
         self.resolved_at = Some(now);
@@ -193,6 +212,7 @@ impl Ticket {
         Ok(())
     }
 
+    /// Stamps `closed_at`, which starts the reopen window.
     pub fn close(&mut self, now: OffsetDateTime) -> Result<(), TransitionError> {
         self.status = self.status.try_close()?;
         self.closed_at = Some(now);

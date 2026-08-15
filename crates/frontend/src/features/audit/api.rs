@@ -33,14 +33,17 @@ async fn for_entity(
     client::get_json(&format!("/audit{q}")).await
 }
 
+/// Audit trail for one request, newest first; server caps `limit` at 200.
 pub async fn request_trail(id: RequestId, limit: u32) -> Result<Vec<AuditLogDto>, FrontendError> {
     for_entity("project", "requests", id.0, limit).await
 }
 
+/// Audit trail for one ticket, newest first; server caps `limit` at 200.
 pub async fn ticket_trail(id: TicketId, limit: u32) -> Result<Vec<AuditLogDto>, FrontendError> {
     for_entity("ticket", "tickets", id.0, limit).await
 }
 
+/// Audit trail for one project, newest first; server caps `limit` at 200.
 pub async fn project_trail(id: ProjectId, limit: u32) -> Result<Vec<AuditLogDto>, FrontendError> {
     for_entity("project", "projects", id.0, limit).await
 }

@@ -26,22 +26,41 @@ use crate::{
     resolve,
 };
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/daily-reports", routing::get(list_mine))
-        .route(
-            "/daily-reports/{date}",
-            routing::get(get_by_date).put(upsert),
-        )
-        .route("/daily-reports/{id}/submit", routing::post(submit))
-        .route("/daily-reports/{id}/review", routing::post(review))
-        .route("/groups/{id}/daily-reports", routing::get(list_for_group))
-}
-
 #[derive(Deserialize)]
 struct RangeQuery {
     from: Date,
     to: Date,
+}
+
+/// Resolves one report's owner + reviewer summaries.
+async fn single(state: &AppState, report: &DailyReport) -> Result<DailyReportDto, AppError> {
+    let user = resolve::user_summary(&state.user, &state.group, report.user_id).await?;
+    let reviewed_by =
+        resolve::opt_user_summary(&state.user, &state.group, report.reviewed_by).await?;
+    Ok(dto::daily_report_dto(report, user, reviewed_by))
+}
+
+/// Resolves a batch of reports, deduplicating owner / reviewer lookups.
+async fn many(
+    state: &AppState,
+    reports: Vec<DailyReport>,
+) -> Result<Vec<DailyReportDto>, AppError> {
+    let mut ids: Vec<UserId> = Vec::with_capacity(reports.len() * 2);
+    for r in &reports {
+        ids.push(r.user_id);
+        if let Some(reviewer) = r.reviewed_by {
+            ids.push(reviewer);
+        }
+    }
+    let users = resolve::user_map(&state.user, &state.group, ids).await?;
+    Ok(reports
+        .iter()
+        .map(|r| {
+            let user = resolve::summary_from(&users, r.user_id);
+            let reviewed_by = r.reviewed_by.map(|id| resolve::summary_from(&users, id));
+            dto::daily_report_dto(r, user, reviewed_by)
+        })
+        .collect())
 }
 
 async fn list_mine(
@@ -128,33 +147,14 @@ async fn list_for_group(
     Ok(Json(many(&state, reports).await?))
 }
 
-/// Resolves one report's owner + reviewer summaries.
-async fn single(state: &AppState, report: &DailyReport) -> Result<DailyReportDto, AppError> {
-    let user = resolve::user_summary(&state.user, &state.group, report.user_id).await?;
-    let reviewed_by =
-        resolve::opt_user_summary(&state.user, &state.group, report.reviewed_by).await?;
-    Ok(dto::daily_report_dto(report, user, reviewed_by))
-}
-
-/// Resolves a batch of reports, deduplicating owner / reviewer lookups.
-async fn many(
-    state: &AppState,
-    reports: Vec<DailyReport>,
-) -> Result<Vec<DailyReportDto>, AppError> {
-    let mut ids: Vec<UserId> = Vec::with_capacity(reports.len() * 2);
-    for r in &reports {
-        ids.push(r.user_id);
-        if let Some(reviewer) = r.reviewed_by {
-            ids.push(reviewer);
-        }
-    }
-    let users = resolve::user_map(&state.user, &state.group, ids).await?;
-    Ok(reports
-        .iter()
-        .map(|r| {
-            let user = resolve::summary_from(&users, r.user_id);
-            let reviewed_by = r.reviewed_by.map(|id| resolve::summary_from(&users, id));
-            dto::daily_report_dto(r, user, reviewed_by)
-        })
-        .collect())
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/daily-reports", routing::get(list_mine))
+        .route(
+            "/daily-reports/{date}",
+            routing::get(get_by_date).put(upsert),
+        )
+        .route("/daily-reports/{id}/submit", routing::post(submit))
+        .route("/daily-reports/{id}/review", routing::post(review))
+        .route("/groups/{id}/daily-reports", routing::get(list_for_group))
 }

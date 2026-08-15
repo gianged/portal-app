@@ -34,8 +34,7 @@ impl NotificationService {
     /// Lists the actor's notifications, optionally only unread ones.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not active, or a repository error if
-    /// the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not active, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, unread_only = ?unread_only, limit = ?limit))]
     pub async fn list_for_user(
         &self,
@@ -53,8 +52,7 @@ impl NotificationService {
     /// Counts the actor's unread notifications.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not active, or a repository error if
-    /// the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not active, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn count_unread(&self, actor: UserId) -> Result<u64> {
         self.perms.require_active(actor).await?;
@@ -67,8 +65,7 @@ impl NotificationService {
     /// marked.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not active, or a repository error if
-    /// the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not active, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, ids = ids.len()))]
     pub async fn mark_read_many(&self, actor: UserId, ids: &[NotificationId]) -> Result<u64> {
         self.perms.require_active(actor).await?;

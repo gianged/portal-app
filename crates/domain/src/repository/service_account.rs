@@ -2,6 +2,7 @@ use async_trait::async_trait;
 
 use crate::{error::RepositoryError, ids::ServiceAccountId, model::ServiceAccount};
 
+/// Service accounts backing the `pak_*` keys on the external read API.
 #[async_trait]
 pub trait ServiceAccountRepository: Send + Sync {
     async fn create(&self, account: &ServiceAccount) -> Result<(), RepositoryError>;

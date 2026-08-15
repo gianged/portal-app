@@ -9,7 +9,7 @@ use domain::{
     ids::UserId,
     model::{NotificationKind, NotificationPayload, UserStatus},
     ports::{
-        job_queue::{JobQueue, QUEUE_EMAILS},
+        job_queue::{JobQueue, Queue},
         mailer::EmailMessage,
     },
     repository::UserRepository,
@@ -132,7 +132,7 @@ impl EmailNotifier {
                     continue;
                 }
             };
-            if let Err(e) = self.queue.enqueue(QUEUE_EMAILS, &bytes).await {
+            if let Err(e) = self.queue.enqueue(Queue::Emails, &bytes).await {
                 tracing::warn!(error = %e, to = %message.to, "email: enqueue failed");
             }
         }
@@ -203,7 +203,7 @@ mod tests {
 
     #[async_trait]
     impl JobQueue for RecordingQueue {
-        async fn enqueue(&self, _queue: &str, payload: &[u8]) -> Result<(), JobError> {
+        async fn enqueue(&self, _queue: Queue, payload: &[u8]) -> Result<(), JobError> {
             self.sent.lock().unwrap().push(payload.to_vec());
             Ok(())
         }

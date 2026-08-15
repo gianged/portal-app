@@ -29,6 +29,10 @@ pub struct SupervisorHandle {
     slot: Arc<Mutex<ChildSlot>>,
 }
 
+fn lock(slot: &Mutex<ChildSlot>) -> MutexGuard<'_, ChildSlot> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl SupervisorHandle {
     /// Stops the supervisor and aborts the currently-running child.
     pub fn abort(&self) {
@@ -66,8 +70,7 @@ where
             let started = Instant::now();
             let child = tokio::spawn(factory());
             {
-                // Register under the lock so an abort racing the spawn still
-                // cancels this child instead of orphaning it.
+                // register under lock: abort racing the spawn must not orphan this child
                 let mut slot = lock(&shared);
                 if slot.stopped {
                     child.abort();
@@ -98,8 +101,4 @@ where
         }
     });
     SupervisorHandle { handle, slot }
-}
-
-fn lock(slot: &Mutex<ChildSlot>) -> MutexGuard<'_, ChildSlot> {
-    slot.lock().unwrap_or_else(PoisonError::into_inner)
 }

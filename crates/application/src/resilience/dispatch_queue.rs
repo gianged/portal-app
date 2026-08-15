@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use domain::{
     error::JobError,
-    ports::{job_queue::JobQueue, spool::Spool},
+    ports::{
+        job_queue::{JobQueue, Queue},
+        spool::Spool,
+    },
 };
 
 use super::circuit::{CircuitBreaker, CircuitConfig};
@@ -13,7 +16,7 @@ use super::circuit::{CircuitBreaker, CircuitConfig};
 /// One spooled dispatch: enough to replay the enqueue on the workers side.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpooledJob {
-    pub queue: String,
+    pub queue: Queue,
     pub payload: Vec<u8>,
     /// W3C traceparent captured at emit time, so the replayed job keeps the
     /// original trace instead of the drainer's.
@@ -61,7 +64,7 @@ impl DispatchQueue {
         queue_impl: &dyn JobQueue,
         breaker: &CircuitBreaker,
         hop: &'static str,
-        queue: &str,
+        queue: Queue,
         payload: &[u8],
     ) -> bool {
         let Some(permit) = breaker.acquire() else {
@@ -74,7 +77,7 @@ impl DispatchQueue {
             }
             Err(e) => {
                 permit.record_failure();
-                tracing::warn!(hop, queue, error = %e, "job dispatch hop failed");
+                tracing::warn!(hop, queue = queue.as_str(), error = %e, "job dispatch hop failed");
                 false
             }
         }
@@ -83,7 +86,7 @@ impl DispatchQueue {
 
 #[async_trait]
 impl JobQueue for DispatchQueue {
-    async fn enqueue(&self, queue: &str, payload: &[u8]) -> Result<(), JobError> {
+    async fn enqueue(&self, queue: Queue, payload: &[u8]) -> Result<(), JobError> {
         if Self::try_hop(
             self.primary.as_ref(),
             &self.primary_breaker,
@@ -107,7 +110,7 @@ impl JobQueue for DispatchQueue {
             return Ok(());
         }
         let entry = serde_json::to_vec(&SpooledJob {
-            queue: queue.to_owned(),
+            queue,
             payload: payload.to_vec(),
             traceparent: (self.traceparent)(),
         })
@@ -115,7 +118,10 @@ impl JobQueue for DispatchQueue {
         self.spool.push(&entry).await.map_err(|e| {
             JobError::Backend(format!("dispatch chain exhausted, spool failed: {e}"))
         })?;
-        tracing::warn!(queue, "job spooled: grpc and apalis hops unavailable");
+        tracing::warn!(
+            queue = queue.as_str(),
+            "job spooled: grpc and apalis hops unavailable"
+        );
         Ok(())
     }
 }
@@ -141,7 +147,7 @@ mod tests {
 
     #[async_trait]
     impl JobQueue for FakeQueue {
-        async fn enqueue(&self, _queue: &str, _payload: &[u8]) -> Result<(), JobError> {
+        async fn enqueue(&self, _queue: Queue, _payload: &[u8]) -> Result<(), JobError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail {
                 Err(JobError::Backend("down".into()))
@@ -199,7 +205,7 @@ mod tests {
             entries: Mutex::new(Vec::new()),
         });
         let dq = dispatch(primary.clone(), fallback.clone(), spool);
-        dq.enqueue("notifications", b"x").await.unwrap();
+        dq.enqueue(Queue::Notifications, b"x").await.unwrap();
         assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
         assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
     }
@@ -211,7 +217,7 @@ mod tests {
             entries: Mutex::new(Vec::new()),
         });
         let dq = dispatch(primary.clone(), fallback.clone(), spool);
-        dq.enqueue("audit", b"x").await.unwrap();
+        dq.enqueue(Queue::Emails, b"x").await.unwrap();
         assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -222,13 +228,12 @@ mod tests {
             entries: Mutex::new(Vec::new()),
         });
         let dq = dispatch(primary.clone(), fallback.clone(), spool);
-        // Default threshold is 3 consecutive failures; the 4th emit must not
-        // touch the primary at all.
+        // default threshold is 3 failures; the 4th emit must skip the primary
         for _ in 0..3 {
-            dq.enqueue("audit", b"x").await.unwrap();
+            dq.enqueue(Queue::Emails, b"x").await.unwrap();
         }
         assert_eq!(primary.calls.load(Ordering::SeqCst), 3);
-        dq.enqueue("audit", b"x").await.unwrap();
+        dq.enqueue(Queue::Emails, b"x").await.unwrap();
         assert_eq!(primary.calls.load(Ordering::SeqCst), 3);
         assert_eq!(fallback.calls.load(Ordering::SeqCst), 4);
     }
@@ -240,11 +245,11 @@ mod tests {
             entries: Mutex::new(Vec::new()),
         });
         let dq = dispatch(primary, fallback, spool.clone());
-        dq.enqueue("audit", b"payload").await.unwrap();
+        dq.enqueue(Queue::Emails, b"payload").await.unwrap();
         let entries = spool.entries.lock().unwrap();
         assert_eq!(entries.len(), 1);
         let job: SpooledJob = serde_json::from_slice(&entries[0]).unwrap();
-        assert_eq!(job.queue, "audit");
+        assert_eq!(job.queue, Queue::Emails);
         assert_eq!(job.payload, b"payload");
     }
 }

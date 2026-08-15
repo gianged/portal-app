@@ -4,106 +4,29 @@ use time::OffsetDateTime;
 use crate::dto::{
     common::{GroupSummaryDto, UserSummaryDto},
     ids::{ProjectId, RequestAttachmentId, RequestId, UserId},
+    wire_enum,
 };
 
-/// Mirrors `domain::model::RequestStatus`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RequestStatus {
-    Draft,
-    Submitted,
-    Assigned,
-    InProgress,
-    Review,
-    Completed,
-    Cancelled,
-}
-
-impl RequestStatus {
-    /// Every variant in lifecycle order, for building select options.
-    pub const ALL: [Self; 7] = [
-        Self::Draft,
-        Self::Submitted,
-        Self::Assigned,
-        Self::InProgress,
-        Self::Review,
-        Self::Completed,
-        Self::Cancelled,
-    ];
-
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Draft => "Draft",
-            Self::Submitted => "Submitted",
-            Self::Assigned => "Assigned",
-            Self::InProgress => "In Progress",
-            Self::Review => "Review",
-            Self::Completed => "Completed",
-            Self::Cancelled => "Cancelled",
-        }
-    }
-
-    /// Canonical wire string (the serde `snake_case` tag).
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Draft => "draft",
-            Self::Submitted => "submitted",
-            Self::Assigned => "assigned",
-            Self::InProgress => "in_progress",
-            Self::Review => "review",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    /// Parses a wire string produced by [`Self::as_str`].
-    #[must_use]
-    pub fn from_wire(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|v| v.as_str() == s)
+wire_enum! {
+    /// Mirrors `domain::model::RequestStatus`. Variants are in lifecycle order.
+    RequestStatus {
+        Draft => "draft" | "Draft",
+        Submitted => "submitted" | "Submitted",
+        Assigned => "assigned" | "Assigned",
+        InProgress => "in_progress" | "In Progress",
+        Review => "review" | "Review",
+        Completed => "completed" | "Completed",
+        Cancelled => "cancelled" | "Cancelled",
     }
 }
 
-/// Mirrors `domain::model::RequestPriority`. Request-specific, so it lives here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RequestPriority {
-    Low,
-    Normal,
-    High,
-    Urgent,
-}
-
-impl RequestPriority {
-    /// Every variant, for building select options.
-    pub const ALL: [Self; 4] = [Self::Low, Self::Normal, Self::High, Self::Urgent];
-
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Low => "Low",
-            Self::Normal => "Normal",
-            Self::High => "High",
-            Self::Urgent => "Urgent",
-        }
-    }
-
-    /// Canonical wire string (the serde `snake_case` tag).
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Normal => "normal",
-            Self::High => "high",
-            Self::Urgent => "urgent",
-        }
-    }
-
-    /// Parses a wire string produced by [`Self::as_str`].
-    #[must_use]
-    pub fn from_wire(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|v| v.as_str() == s)
+wire_enum! {
+    /// Mirrors `domain::model::RequestPriority`. Request-specific, so it lives here.
+    RequestPriority {
+        Low => "low" | "Low",
+        Normal => "normal" | "Normal",
+        High => "high" | "High",
+        Urgent => "urgent" | "Urgent",
     }
 }
 
@@ -178,27 +101,4 @@ pub struct AssignRequestRequest {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SetRequestProgressRequest {
     pub progress: u8,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{RequestPriority, RequestStatus};
-
-    #[test]
-    fn wire_helpers_match_serde() {
-        for s in RequestStatus::ALL {
-            assert_eq!(
-                serde_json::to_string(&s).unwrap(),
-                format!("\"{}\"", s.as_str())
-            );
-            assert_eq!(RequestStatus::from_wire(s.as_str()), Some(s));
-        }
-        for p in RequestPriority::ALL {
-            assert_eq!(
-                serde_json::to_string(&p).unwrap(),
-                format!("\"{}\"", p.as_str())
-            );
-            assert_eq!(RequestPriority::from_wire(p.as_str()), Some(p));
-        }
-    }
 }

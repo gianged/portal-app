@@ -3,7 +3,7 @@ use std::sync::Arc;
 use domain::{
     ids::{ChannelId, MessageId, UserId},
     model::{Announcement, Message},
-    repository::ChatRepository,
+    repository::{AnnouncementRepository, ChannelRepository, MessageRepository},
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -18,8 +18,13 @@ use crate::{
 /// Cap on the announcement rail; the partition only grows over company lifetime.
 const LIST_MAX: u32 = 200;
 
+/// The announcement rail: leader or sub-leader posts to a group channel, HR to
+/// the general channel. Immutable after a 15-minute grace period, so edits and
+/// deletes are gated on the post time, not only the actor.
 pub struct AnnouncementService {
-    chats: Arc<dyn ChatRepository>,
+    channels: Arc<dyn ChannelRepository>,
+    messages: Arc<dyn MessageRepository>,
+    announcements: Arc<dyn AnnouncementRepository>,
     perms: Arc<Permissions>,
     events: Arc<EventBus>,
 }
@@ -27,12 +32,16 @@ pub struct AnnouncementService {
 impl AnnouncementService {
     #[must_use]
     pub fn new(
-        chats: Arc<dyn ChatRepository>,
+        channels: Arc<dyn ChannelRepository>,
+        messages: Arc<dyn MessageRepository>,
+        announcements: Arc<dyn AnnouncementRepository>,
         perms: Arc<Permissions>,
         events: Arc<EventBus>,
     ) -> Self {
         Self {
-            chats,
+            channels,
+            messages,
+            announcements,
             perms,
             events,
         }
@@ -42,13 +51,12 @@ impl AnnouncementService {
     ///
     /// # Errors
     /// Returns `Forbidden` if the actor is not active or cannot announce in the
-    /// channel, `NotFound` if the channel does not exist, or a repository error if
-    /// the datastore is unavailable.
+    /// channel, `NotFound` if the channel does not exist, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn post(&self, actor: UserId, cmd: PostAnnouncementCommand) -> Result<Announcement> {
         self.perms.require_active(actor).await?;
         let channel = self
-            .chats
+            .channels
             .find_channel(cmd.channel_id)
             .await?
             .ok_or(Error::NotFound("channel"))?;
@@ -80,7 +88,7 @@ impl AnnouncementService {
         };
 
         // One atomic write: rail row + timeline copy cannot diverge.
-        self.chats
+        self.announcements
             .save_announcement_with_message(&announcement, &message)
             .await?;
         self.events
@@ -100,8 +108,7 @@ impl AnnouncementService {
     /// # Errors
     /// Returns `Forbidden` if the actor is not active or is not the author,
     /// `NotFound` if the announcement does not exist, `Transition` if the edit
-    /// grace period has elapsed, or a repository error if the datastore is
-    /// unavailable.
+    /// grace period has elapsed, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, channel_id = ?channel_id, announcement_id = ?announcement_id))]
     pub async fn edit(
         &self,
@@ -112,7 +119,7 @@ impl AnnouncementService {
     ) -> Result<Announcement> {
         self.perms.require_active(actor).await?;
         let mut announcement = self
-            .chats
+            .announcements
             .find_announcement(channel_id, announcement_id)
             .await?
             .ok_or(Error::NotFound("announcement"))?;
@@ -121,9 +128,12 @@ impl AnnouncementService {
         }
         let now = OffsetDateTime::now_utc();
         announcement.edit(body, now)?;
-        // Rewrite rail + timeline copy in one atomic write; a missing timeline
-        // row (earlier partial write) is healed by rebuilding it from the rail.
-        let message = match self.chats.find_message(channel_id, announcement_id).await? {
+        // missing timeline row (earlier partial write) rebuilt from rail
+        let message = match self
+            .messages
+            .find_message(channel_id, announcement_id)
+            .await?
+        {
             Some(mut m) => {
                 m.edit(announcement.body.clone(), now);
                 m
@@ -140,7 +150,7 @@ impl AnnouncementService {
                 deleted_at: None,
             },
         };
-        self.chats
+        self.announcements
             .save_announcement_with_message(&announcement, &message)
             .await?;
         self.events
@@ -161,8 +171,7 @@ impl AnnouncementService {
     /// # Errors
     /// Returns `Forbidden` if the actor is not active, is not the author within
     /// the grace period, and is not HR, `NotFound` if the announcement does not
-    /// exist, or a repository error if the datastore or authz backend is
-    /// unavailable.
+    /// exist, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, channel_id = ?channel_id, announcement_id = ?announcement_id))]
     pub async fn delete(
         &self,
@@ -172,7 +181,7 @@ impl AnnouncementService {
     ) -> Result<()> {
         self.perms.require_active(actor).await?;
         let announcement = self
-            .chats
+            .announcements
             .find_announcement(channel_id, announcement_id)
             .await?
             .ok_or(Error::NotFound("announcement"))?;
@@ -182,7 +191,7 @@ impl AnnouncementService {
         if !author_within_grace && !self.perms.is_hr(actor).await? {
             return Err(Error::Forbidden);
         }
-        self.chats
+        self.announcements
             .delete_announcement_with_message(channel_id, announcement_id)
             .await?;
         self.events
@@ -200,8 +209,7 @@ impl AnnouncementService {
     ///
     /// # Errors
     /// Returns `Forbidden` if the actor is not active or cannot view the channel,
-    /// `NotFound` if the channel does not exist, or a repository error if the
-    /// datastore is unavailable.
+    /// `NotFound` if the channel does not exist, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, channel_id = ?channel_id))]
     pub async fn list_for_channel(
         &self,
@@ -210,11 +218,14 @@ impl AnnouncementService {
     ) -> Result<Vec<Announcement>> {
         self.perms.require_active(actor).await?;
         let channel = self
-            .chats
+            .channels
             .find_channel(channel_id)
             .await?
             .ok_or(Error::NotFound("channel"))?;
         self.perms.require_can_view_channel(actor, &channel).await?;
-        Ok(self.chats.list_announcements(channel_id, LIST_MAX).await?)
+        Ok(self
+            .announcements
+            .list_announcements(channel_id, LIST_MAX)
+            .await?)
     }
 }

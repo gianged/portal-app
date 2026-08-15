@@ -30,15 +30,6 @@ use crate::{
     resolve,
 };
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/flex-hours", routing::post(create).get(list_mine))
-        .route("/flex-hours/month-delta", routing::get(month_delta))
-        .route("/flex-hours/queue/leader", routing::get(leader_queue))
-        .route("/flex-hours/{id}/cancel", routing::post(cancel))
-        .route("/flex-hours/{id}/decision", routing::post(decision))
-}
-
 #[derive(Deserialize)]
 struct RangeQuery {
     from: Date,
@@ -55,6 +46,33 @@ struct MonthQuery {
     year: i32,
     // u8 so serde rejects out-of-range values instead of a truncating cast.
     month: u8,
+}
+
+/// Resolves one request's owner + leader summaries.
+async fn single(state: &AppState, flex: &FlexHours) -> Result<FlexHoursDto, AppError> {
+    let user = resolve::user_summary(&state.user, &state.group, flex.user_id).await?;
+    let leader = resolve::opt_user_summary(&state.user, &state.group, flex.leader_user_id).await?;
+    Ok(dto::flex_hours_dto(flex, user, leader))
+}
+
+/// Resolves a batch of requests, deduplicating user lookups.
+async fn many(state: &AppState, list: Vec<FlexHours>) -> Result<Vec<FlexHoursDto>, AppError> {
+    let mut ids: Vec<UserId> = Vec::with_capacity(list.len() * 2);
+    for f in &list {
+        ids.push(f.user_id);
+        if let Some(l) = f.leader_user_id {
+            ids.push(l);
+        }
+    }
+    let users = resolve::user_map(&state.user, &state.group, ids).await?;
+    Ok(list
+        .iter()
+        .map(|f| {
+            let user = resolve::summary_from(&users, f.user_id);
+            let leader = f.leader_user_id.map(|id| resolve::summary_from(&users, id));
+            dto::flex_hours_dto(f, user, leader)
+        })
+        .collect())
 }
 
 async fn create(
@@ -129,29 +147,11 @@ async fn decision(
     Ok(Json(single(&state, &flex).await?))
 }
 
-/// Resolves one request's owner + leader summaries.
-async fn single(state: &AppState, flex: &FlexHours) -> Result<FlexHoursDto, AppError> {
-    let user = resolve::user_summary(&state.user, &state.group, flex.user_id).await?;
-    let leader = resolve::opt_user_summary(&state.user, &state.group, flex.leader_user_id).await?;
-    Ok(dto::flex_hours_dto(flex, user, leader))
-}
-
-/// Resolves a batch of requests, deduplicating user lookups.
-async fn many(state: &AppState, list: Vec<FlexHours>) -> Result<Vec<FlexHoursDto>, AppError> {
-    let mut ids: Vec<UserId> = Vec::with_capacity(list.len() * 2);
-    for f in &list {
-        ids.push(f.user_id);
-        if let Some(l) = f.leader_user_id {
-            ids.push(l);
-        }
-    }
-    let users = resolve::user_map(&state.user, &state.group, ids).await?;
-    Ok(list
-        .iter()
-        .map(|f| {
-            let user = resolve::summary_from(&users, f.user_id);
-            let leader = f.leader_user_id.map(|id| resolve::summary_from(&users, id));
-            dto::flex_hours_dto(f, user, leader)
-        })
-        .collect())
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/flex-hours", routing::post(create).get(list_mine))
+        .route("/flex-hours/month-delta", routing::get(month_delta))
+        .route("/flex-hours/queue/leader", routing::get(leader_queue))
+        .route("/flex-hours/{id}/cancel", routing::post(cancel))
+        .route("/flex-hours/{id}/decision", routing::post(decision))
 }

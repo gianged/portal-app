@@ -34,6 +34,65 @@ fn action_variant(action: AuditAction) -> BadgeVariant {
     }
 }
 
+/// First dash-delimited group of a UUID, enough to disambiguate at a glance.
+fn short_uuid(id: &str) -> String {
+    id.split('-').next().unwrap_or(id).to_owned()
+}
+
+fn audit_row(log: &AuditLogDto) -> AnyView {
+    // A `None` actor is a system action (or a since-deleted user).
+    let actor = log
+        .actor
+        .as_ref()
+        .map_or_else(|| "System".to_owned(), |a| a.full_name.clone());
+    let when = format::relative_time(log.occurred_at);
+    let entity = format!("{}.{}", log.entity_schema, log.entity_table);
+    let short_id = short_uuid(&log.entity_id.to_string());
+    let variant = action_variant(log.action);
+    let action = log.action.label();
+
+    let row = theme::class(format!(
+        "display: flex; align-items: center; gap: {g}; padding: {p} 0; \
+         border-bottom: 1px solid {b};",
+        g = space::D3,
+        p = space::D2,
+        b = color::BORDER,
+    ));
+    let body = theme::class("flex: 1; min-width: 0;");
+    let actor_cls = theme::class(format!(
+        "font-family: {ff}; font-size: {fs}; font-weight: {fw}; color: {c};",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_SMALL,
+        fw = typography::WEIGHT_SEMIBOLD,
+        c = color::TEXT_STRONG,
+    ));
+    let meta_cls = theme::class(format!(
+        "font-family: {ff}; font-size: {fs}; color: {c};",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_CAPTION,
+        c = color::TEXT_MUTED,
+    ));
+    let when_cls = theme::class(format!(
+        "font-family: {ff}; font-size: {fs}; color: {c}; flex-shrink: 0;",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_TINY,
+        c = color::TEXT_FAINT,
+    ));
+
+    view! {
+        <div class=row>
+            <Avatar name=actor.clone() size=AvatarSize::Sm tone=format::tone_for(&actor) />
+            <div class=body>
+                <div class=actor_cls>{actor}</div>
+                <div class=meta_cls>{format!("{entity} · {short_id}")}</div>
+            </div>
+            <Badge variant=variant>{action}</Badge>
+            <span class=when_cls>{when}</span>
+        </div>
+    }
+    .into_any()
+}
+
 #[component]
 pub fn AuditLogIndex() -> impl IntoView {
     let items: Loadable<Vec<AuditLogDto>> = Loadable::new();
@@ -132,63 +191,4 @@ pub fn AuditTrailPanel(
             .into_any()
         }}
     }
-}
-
-fn audit_row(log: &AuditLogDto) -> AnyView {
-    // A `None` actor is a system action (or a since-deleted user).
-    let actor = log
-        .actor
-        .as_ref()
-        .map_or_else(|| "System".to_owned(), |a| a.full_name.clone());
-    let when = format::relative_time(log.occurred_at);
-    let entity = format!("{}.{}", log.entity_schema, log.entity_table);
-    let short_id = short_uuid(&log.entity_id.to_string());
-    let variant = action_variant(log.action);
-    let action = log.action.label();
-
-    let row = theme::class(format!(
-        "display: flex; align-items: center; gap: {g}; padding: {p} 0; \
-         border-bottom: 1px solid {b};",
-        g = space::D3,
-        p = space::D2,
-        b = color::BORDER,
-    ));
-    let body = theme::class("flex: 1; min-width: 0;");
-    let actor_cls = theme::class(format!(
-        "font-family: {ff}; font-size: {fs}; font-weight: {fw}; color: {c};",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_SMALL,
-        fw = typography::WEIGHT_SEMIBOLD,
-        c = color::TEXT_STRONG,
-    ));
-    let meta_cls = theme::class(format!(
-        "font-family: {ff}; font-size: {fs}; color: {c};",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_CAPTION,
-        c = color::TEXT_MUTED,
-    ));
-    let when_cls = theme::class(format!(
-        "font-family: {ff}; font-size: {fs}; color: {c}; flex-shrink: 0;",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_TINY,
-        c = color::TEXT_FAINT,
-    ));
-
-    view! {
-        <div class=row>
-            <Avatar name=actor.clone() size=AvatarSize::Sm tone=format::tone_for(&actor) />
-            <div class=body>
-                <div class=actor_cls>{actor}</div>
-                <div class=meta_cls>{format!("{entity} · {short_id}")}</div>
-            </div>
-            <Badge variant=variant>{action}</Badge>
-            <span class=when_cls>{when}</span>
-        </div>
-    }
-    .into_any()
-}
-
-/// First dash-delimited group of a UUID, enough to disambiguate at a glance.
-fn short_uuid(id: &str) -> String {
-    id.split('-').next().unwrap_or(id).to_owned()
 }

@@ -2,32 +2,37 @@
 //! overtime" list (with cancel), and approval queues for leaders and HR. The
 //! server is the real authorization and cap gate.
 
-use leptos::{prelude::*, task};
-use uuid::Uuid;
+use leptos::prelude::*;
 
-use shared::dto::group::GroupDto;
-use shared::dto::ids::GroupId;
 use shared::dto::overtime::{
     CreateOvertimeRequest, DecideOvertimeRequest, OvertimeDto, OvertimeStatus,
 };
 use shared::dto::policy::PolicyDto;
-use shared::dto::user::UserRole;
 use shared::validation::overtime;
 
-use crate::features::groups::api as groups_api;
+use crate::api::error::FrontendError;
+use crate::features::approvals::{ApprovalQueues, HrQueue, LeaderQueue};
 use crate::features::overtime::api;
 use crate::features::policy::api as policy_api;
 use crate::features::ui;
 use crate::primitives::button::{Button, ButtonSize, ButtonVariant};
 use crate::primitives::card::Card;
 use crate::primitives::input::{FieldError, FieldLabel, Input};
-use crate::primitives::select::Select;
 use crate::primitives::stack::{Gap, Stack};
-use crate::state::auth::AuthState;
 use crate::state::toast::ToastState;
 use crate::theme::{self, space};
 use crate::util::date;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::{Invalidate, mutate, mutate_reporting};
+
+/// Work date and hours, the half both row lines share.
+fn work_line(overtime: &OvertimeDto) -> String {
+    format!(
+        "{} · {} hour(s)",
+        date::to_iso(overtime.work_date),
+        overtime.hours
+    )
+}
 
 // --- request + my list ---
 
@@ -42,7 +47,7 @@ pub fn Overtime() -> impl IntoView {
     let saving = RwSignal::new(false);
 
     let mine: Loadable<Vec<OvertimeDto>> = Loadable::new();
-    let tick = RwSignal::new(0u32);
+    let tick = Invalidate::new();
     Effect::new(move |_| {
         let _ = tick.get();
         let (from, to) = date::attendance_window();
@@ -54,10 +59,6 @@ pub fn Overtime() -> impl IntoView {
     Effect::new(move |_| load::load(policy, policy_api::get_policy()));
 
     let submit = Callback::new(move |_| {
-        if saving.get_untracked() {
-            return;
-        }
-        err.set(None);
         let Ok(parsed) = hours.get_untracked().trim().parse::<f64>() else {
             err.set(Some("Hours must be a number".into()));
             return;
@@ -75,24 +76,20 @@ pub fn Overtime() -> impl IntoView {
             err.set(Some(e.to_string()));
             return;
         }
-        saving.set(true);
-        task::spawn_local(async move {
-            match api::create(&req).await {
-                Ok(_) => {
-                    toast.success("Overtime requested");
-                    reason.set(String::new());
-                    tick.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    toast.error_from(&e);
-                    err.set(Some(e.to_string()));
-                }
-            }
-            saving.set(false);
-        });
+        mutate_reporting(
+            saving,
+            toast,
+            err,
+            async move { api::create(&req).await },
+            move |_| {
+                toast.success("Overtime requested");
+                reason.set(String::new());
+                tick.bump();
+            },
+        );
     });
 
-    let on_changed = Callback::new(move |()| tick.update(|n| *n += 1));
+    let on_changed = Callback::new(move |()| tick.bump());
 
     let grid = theme::class(format!(
         "display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: {g};",
@@ -168,19 +165,9 @@ fn MyRow(overtime: OvertimeDto, on_changed: Callback<()>) -> impl IntoView {
     );
 
     let cancel = move |_| {
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        task::spawn_local(async move {
-            match api::cancel(id).await {
-                Ok(_) => {
-                    toast.success("Cancelled");
-                    on_changed.run(());
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            busy.set(false);
+        mutate(busy, toast, api::cancel(id), move |_| {
+            toast.success("Cancelled");
+            on_changed.run(());
         });
     };
 
@@ -190,11 +177,7 @@ fn MyRow(overtime: OvertimeDto, on_changed: Callback<()>) -> impl IntoView {
     ));
     let muted = ui::muted_class();
     let strong = ui::strong_class();
-    let line = format!(
-        "{} · {} hour(s)",
-        date::to_iso(overtime.work_date),
-        overtime.hours
-    );
+    let line = work_line(&overtime);
 
     view! {
         <Card>
@@ -216,174 +199,59 @@ fn MyRow(overtime: OvertimeDto, on_changed: Callback<()>) -> impl IntoView {
 
 // --- approval queues ---
 
-#[component]
-pub fn Approvals() -> impl IntoView {
-    let auth = use_context::<AuthState>().expect("AuthState context");
-    // Leader queue is per-group membership on the server; the flattened role stays display-only.
-    let show_leader = auth.leads_any_group();
-    let is_hr = auth
-        .user
-        .with(|u| u.as_ref().is_some_and(|x| matches!(x.role, UserRole::Hr)));
-
-    view! {
-        <Stack gap=Gap::Lg>
-            {show_leader.then(|| view! { <LeaderQueue /> })}
-            {is_hr.then(|| view! { <HrQueue /> })}
-            {(!show_leader && !is_hr).then(|| load::note("You have no approval queues."))}
-        </Stack>
-    }
+async fn leader_decide(
+    overtime: OvertimeDto,
+    approve: bool,
+    note: String,
+) -> Result<OvertimeDto, FrontendError> {
+    api::leader_decision(overtime.id, &DecideOvertimeRequest { approve, note }).await
 }
 
-#[component]
-fn LeaderQueue() -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let groups: RwSignal<Vec<GroupDto>> = RwSignal::new(Vec::new());
-    Effect::new(move |_| {
-        task::spawn_local(async move {
-            match groups_api::list().await {
-                Ok(list) => groups.set(list),
-                Err(e) => toast.error_from(&e),
-            }
-        });
-    });
-
-    let group = RwSignal::new(String::new());
-    let queue: Loadable<Vec<OvertimeDto>> = Loadable::new();
-    let tick = RwSignal::new(0u32);
-    Effect::new(move |_| {
-        let _ = tick.get();
-        let Ok(gid) = Uuid::parse_str(&group.get()) else {
-            queue.set(None);
-            return;
-        };
-        load::load(queue, async move { api::leader_queue(GroupId(gid)).await });
-    });
-    let on_done = Callback::new(move |()| tick.update(|n| *n += 1));
-
-    view! {
-        <Stack gap=Gap::Sm>
-            {ui::eyebrow_title("Leader queue")}
-            <div class=theme::class("min-width: 220px; max-width: 320px;")>
-                <FieldLabel for_id="ot-grp">"Group"</FieldLabel>
-                <Select value=group on_change=Callback::new(move |v| group.set(v))>
-                    <option value="">"— select group —"</option>
-                    {move || groups.get().into_iter().map(|g| {
-                        view! { <option value=g.id.0.to_string()>{g.name}</option> }
-                    }).collect_view()}
-                </Select>
-            </div>
-            {move || {
-                if group.get().is_empty() {
-                    return load::note("Pick a group to review its pending overtime.");
-                }
-                match queue.get() {
-                    None => load::note("Loading…"),
-                    Some(Err(e)) => load::load_error(&e),
-                    Some(Ok(list)) if list.is_empty() => load::note("No pending requests."),
-                    Some(Ok(list)) => view! {
-                        <Stack gap=Gap::Sm>
-                            {list.into_iter().map(|o| view! {
-                                <DecideCard overtime=o is_hr=false on_done=on_done />
-                            }).collect_view()}
-                        </Stack>
-                    }.into_any(),
-                }
-            }}
-        </Stack>
-    }
+async fn hr_decide(
+    overtime: OvertimeDto,
+    approve: bool,
+    note: String,
+) -> Result<OvertimeDto, FrontendError> {
+    api::hr_decision(overtime.id, &DecideOvertimeRequest { approve, note }).await
 }
 
-#[component]
-fn HrQueue() -> impl IntoView {
-    let queue: Loadable<Vec<OvertimeDto>> = Loadable::new();
-    let tick = RwSignal::new(0u32);
-    Effect::new(move |_| {
-        let _ = tick.get();
-        load::load(queue, api::hr_queue());
-    });
-    let on_done = Callback::new(move |()| tick.update(|n| *n += 1));
-
-    view! {
-        <Stack gap=Gap::Sm>
-            {ui::eyebrow_title("HR queue")}
-            {move || match queue.get() {
-                None => load::note("Loading…"),
-                Some(Err(e)) => load::load_error(&e),
-                Some(Ok(list)) if list.is_empty() => load::note("Nothing awaiting HR."),
-                Some(Ok(list)) => view! {
-                    <Stack gap=Gap::Sm>
-                        {list.into_iter().map(|o| view! {
-                            <DecideCard overtime=o is_hr=true on_done=on_done />
-                        }).collect_view()}
-                    </Stack>
-                }.into_any(),
-            }}
-        </Stack>
-    }
-}
-
-#[component]
-fn DecideCard(overtime: OvertimeDto, is_hr: bool, on_done: Callback<()>) -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let note = RwSignal::new(String::new());
-    let busy = RwSignal::new(false);
-    let id = overtime.id;
-
-    let decide = move |approve: bool| {
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        let req = DecideOvertimeRequest {
-            approve,
-            note: note.get_untracked(),
-        };
-        task::spawn_local(async move {
-            let res = if is_hr {
-                api::hr_decision(id, &req).await
-            } else {
-                api::leader_decision(id, &req).await
-            };
-            match res {
-                Ok(_) => {
-                    toast.success(if approve { "Approved" } else { "Rejected" });
-                    on_done.run(());
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            busy.set(false);
-        });
-    };
-
+/// Requester, work date, hours and reason, the line a queue row is judged on.
+fn decide_summary(overtime: OvertimeDto) -> AnyView {
     let muted = ui::muted_class();
     let strong = ui::strong_class();
-    let line = format!(
-        "{} · {} hour(s)",
-        date::to_iso(overtime.work_date),
-        overtime.hours
-    );
     let reason = overtime.reason.clone();
 
     view! {
-        <Card>
-            <Stack gap=Gap::Sm>
-                <div>
-                    <span class=strong>{overtime.requester.full_name.clone()}</span>
-                    <span class=muted.clone()>{format!("  ·  {line}")}</span>
-                </div>
-                {(!reason.is_empty()).then(|| view! { <div class=muted.clone()>{reason}</div> })}
-                <Input value=note on_input=Callback::new(move |v| note.set(v)) placeholder="Decision note (optional)" />
-                <div class=theme::class(format!("display: flex; gap: {g};", g = space::D2))>
-                    <Button variant=ButtonVariant::Primary size=ButtonSize::Sm
-                        on_click=Callback::new(move |_| decide(true)) disabled=busy>
-                        "Approve"
-                    </Button>
-                    <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm
-                        on_click=Callback::new(move |_| decide(false)) disabled=busy>
-                        "Reject"
-                    </Button>
-                </div>
-            </Stack>
-        </Card>
+        <div>
+            <span class=strong>{overtime.requester.full_name.clone()}</span>
+            <span class=muted.clone()>{format!("  ·  {}", work_line(&overtime))}</span>
+        </div>
+        {(!reason.is_empty()).then(|| view! { <div class=muted.clone()>{reason}</div> })}
+    }
+    .into_any()
+}
+
+#[component]
+pub fn Approvals() -> impl IntoView {
+    view! {
+        <ApprovalQueues
+            leader=|| view! {
+                <LeaderQueue
+                    field_id="ot-grp"
+                    prompt="Pick a group to review its pending overtime."
+                    fetch=api::leader_queue
+                    summary=decide_summary
+                    decide=leader_decide
+                />
+            }
+            hr=|| view! {
+                <HrQueue
+                    title="HR queue"
+                    fetch=api::hr_queue
+                    summary=decide_summary
+                    decide=hr_decide
+                />
+            }
+        />
     }
 }

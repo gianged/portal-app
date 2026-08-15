@@ -37,7 +37,7 @@ sha2 = "0.11"
 axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
 axum-extra = { version = "0.12", features = ["cookie"] }
 # rust_crypto is all-or-nothing; we only use HS256, so the rsa advisory RUSTSEC-2023-0071 is unexploitable.
-jsonwebtoken = { version = "10", default-features = false, features = ["hmac", "rust_crypto"] }
+jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
 tower = { version = "0.5", features = ["limit", "load-shed"] }
 tower-http = { version = "0.7", features = ["trace", "cors", "limit", "set-header", "catch-panic", "timeout", "compression-gzip"] }
 ipnet = "2"

@@ -2,7 +2,7 @@
 //! transactions) and an HR-only grant admin (set a user's yearly entitlement and
 //! post manual adjustments).
 
-use leptos::{prelude::*, task};
+use leptos::prelude::*;
 use web_sys::js_sys::Date;
 
 use shared::dto::ids::UserId;
@@ -24,6 +24,7 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, space, typography};
 use crate::util::date;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::{Invalidate, mutate_reporting};
 
 #[component]
 pub fn MyLeave() -> impl IntoView {
@@ -141,7 +142,7 @@ fn GrantAdmin() -> impl IntoView {
 
     let user = RwSignal::new(None::<UserId>);
     let target_balance: Loadable<LeaveBalanceDto> = Loadable::new();
-    let tick = RwSignal::new(0u32);
+    let tick = Invalidate::new();
     Effect::new(move |_| {
         let _ = tick.get();
         let Some(uid) = user.get() else {
@@ -159,10 +160,6 @@ fn GrantAdmin() -> impl IntoView {
     let busy = RwSignal::new(false);
 
     let set_grant = Callback::new(move |_| {
-        if busy.get_untracked() {
-            return;
-        }
-        err.set(None);
         let Some(uid) = user.get_untracked() else {
             err.set(Some("Pick a user".into()));
             return;
@@ -182,27 +179,19 @@ fn GrantAdmin() -> impl IntoView {
             err.set(Some(e.to_string()));
             return;
         }
-        busy.set(true);
-        task::spawn_local(async move {
-            match api::set_grant(uid, &req).await {
-                Ok(_) => {
-                    toast.success("Grant saved");
-                    tick.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    toast.error_from(&e);
-                    err.set(Some(e.to_string()));
-                }
-            }
-            busy.set(false);
-        });
+        mutate_reporting(
+            busy,
+            toast,
+            err,
+            async move { api::set_grant(uid, &req).await },
+            move |_| {
+                toast.success("Grant saved");
+                tick.bump();
+            },
+        );
     });
 
     let adjust = Callback::new(move |_| {
-        if busy.get_untracked() {
-            return;
-        }
-        err.set(None);
         let Some(uid) = user.get_untracked() else {
             err.set(Some("Pick a user".into()));
             return;
@@ -219,22 +208,18 @@ fn GrantAdmin() -> impl IntoView {
             err.set(Some(e.to_string()));
             return;
         }
-        busy.set(true);
-        task::spawn_local(async move {
-            match api::adjust(uid, &req).await {
-                Ok(_) => {
-                    toast.success("Adjustment posted");
-                    delta.set(String::new());
-                    reason.set(String::new());
-                    tick.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    toast.error_from(&e);
-                    err.set(Some(e.to_string()));
-                }
-            }
-            busy.set(false);
-        });
+        mutate_reporting(
+            busy,
+            toast,
+            err,
+            async move { api::adjust(uid, &req).await },
+            move |_| {
+                toast.success("Adjustment posted");
+                delta.set(String::new());
+                reason.set(String::new());
+                tick.bump();
+            },
+        );
     });
 
     let grid = theme::class(format!(

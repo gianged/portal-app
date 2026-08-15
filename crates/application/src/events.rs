@@ -13,7 +13,7 @@ use domain::{
     },
     ports::{
         event_publisher::EventPublisher,
-        job_queue::{JobQueue, QUEUE_NOTIFICATIONS},
+        job_queue::{JobQueue, Queue},
     },
     repository::OutboxRecord,
 };
@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::error::Result;
 
-// Topic names shared by `DomainEvent::topic` and the routing arrays below.
+// Broadcast topic names; subscribers filter on these.
 const TOPIC_USER: &str = "portal.user";
 const TOPIC_GROUP: &str = "portal.group";
 const TOPIC_PROJECT: &str = "portal.project";
@@ -37,8 +37,7 @@ const TOPIC_ATTENDANCE: &str = "portal.attendance";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DomainEvent {
-    // No `User` payloads anywhere here: serializing one would put the password
-    // hash on the event bus, and no consumer reads more than the ids.
+    // no `User` payloads: serializing one puts the password hash on the event bus
     UserCreated {
         user_id: UserId,
         actor: UserId,
@@ -459,6 +458,69 @@ impl DomainEvent {
         }
     }
 
+    /// Whether this event is mirrored onto the durable notification queue for the
+    /// worker to fan out. Exhaustive on purpose: a new variant cannot compile
+    /// until someone decides, and `NotificationFanout::handle` mirrors this list.
+    #[must_use]
+    pub const fn notifies(&self) -> bool {
+        match self {
+            Self::ProjectInviteSent { .. }
+            | Self::ProjectInviteResponded { .. }
+            | Self::RequestAssigned { .. }
+            | Self::RequestStatusChanged { .. }
+            | Self::TicketRaised { .. }
+            | Self::TicketTriaged { .. }
+            | Self::TicketAssigned { .. }
+            | Self::TicketStatusChanged { .. }
+            | Self::TicketAutoClosed { .. }
+            | Self::CommentAdded { .. }
+            | Self::MessagePosted { .. }
+            | Self::AnnouncementPosted { .. } => true,
+            Self::UserCreated { .. }
+            | Self::UserActivated { .. }
+            | Self::UserDeactivated { .. }
+            | Self::UserReactivated { .. }
+            | Self::UserProfileUpdated { .. }
+            | Self::UserPasswordChanged { .. }
+            | Self::UserPasswordReset { .. }
+            | Self::GroupCreated { .. }
+            | Self::GroupDeleted { .. }
+            | Self::GroupMetadataUpdated { .. }
+            | Self::MembershipAdded { .. }
+            | Self::MembershipRoleChanged { .. }
+            | Self::MembershipDeactivated { .. }
+            | Self::LeadershipTransferred { .. }
+            | Self::ProjectCreated { .. }
+            | Self::ProjectMetadataUpdated { .. }
+            | Self::ProjectStatusChanged { .. }
+            | Self::ProjectCollaboratorRemoved { .. }
+            | Self::RequestCreated { .. }
+            | Self::RequestMetadataUpdated { .. }
+            | Self::RequestProgressUpdated { .. }
+            | Self::CommentEdited { .. }
+            | Self::CommentDeleted { .. }
+            | Self::MessageEdited { .. }
+            | Self::MessageDeleted { .. }
+            | Self::AnnouncementEdited { .. }
+            | Self::AnnouncementDeleted { .. }
+            | Self::AttendancePolicyUpdated { .. }
+            | Self::DailyReportSubmitted { .. }
+            | Self::DailyReportReviewed { .. }
+            | Self::LeaveBalanceAdjusted { .. }
+            | Self::LeaveBalanceExpiring { .. }
+            | Self::DayOffRequested { .. }
+            | Self::DayOffDecided { .. }
+            | Self::DayOffCancelled { .. }
+            | Self::OvertimeRequested { .. }
+            | Self::OvertimeDecided { .. }
+            | Self::OvertimeCancelled { .. }
+            | Self::FlexRequested { .. }
+            | Self::FlexDecided { .. }
+            | Self::FlexCancelled { .. }
+            | Self::FlexMonthUnreconciled { .. } => false,
+        }
+    }
+
     /// Audit-outbox row for this event: the same serialised bytes the bus
     /// broadcasts, committed atomically with the entity write that caused it.
     ///
@@ -475,16 +537,6 @@ impl DomainEvent {
         }
     }
 }
-
-/// Topics whose events are mirrored onto the durable job queue for the worker to
-/// fan out as notifications.
-const NOTIFY_TOPICS: &[&str] = &[
-    TOPIC_TICKET,
-    TOPIC_ANNOUNCEMENT,
-    TOPIC_REQUEST,
-    TOPIC_PROJECT,
-    TOPIC_CHAT,
-];
 
 /// Dispatches every [`DomainEvent`] to a broadcast publisher (Redis pub/sub) and a
 /// durable job queue (apalis), feeding both the same serialised bytes. Audit is
@@ -517,15 +569,15 @@ impl EventBus {
         if let Err(e) = self.publisher.publish(topic, &payload).await {
             tracing::warn!(topic, error = %e, "event broadcast failed; realtime update dropped");
         }
-        if NOTIFY_TOPICS.contains(&topic)
-            && let Err(e) = self.jobs.enqueue(QUEUE_NOTIFICATIONS, &payload).await
+        if event.notifies()
+            && let Err(e) = self.jobs.enqueue(Queue::Notifications, &payload).await
         {
             tracing::error!(topic, error = %e, "notification enqueue failed; dropping fanout job");
         }
     }
 
     /// Broadcasts `event` to the real-time publisher only, skipping the durable job
-    /// queue and the `NOTIFY_TOPICS` / `AUDIT_TOPICS` routing that callers own.
+    /// queue and the [`DomainEvent::notifies`] routing that callers own.
     ///
     /// # Errors
     /// Returns an `Event` error if publishing to the broadcast publisher fails.
@@ -541,9 +593,9 @@ impl EventBus {
     }
 
     /// Enqueues `event` onto the durable notification queue only, skipping the
-    /// broadcast and the `NOTIFY_TOPICS` / `AUDIT_TOPICS` routing. Best-effort
-    /// like the notify path in [`Self::emit`]: a dead dispatch chain logs and
-    /// drops instead of failing the caller.
+    /// broadcast and the [`DomainEvent::notifies`] routing. Best-effort like the
+    /// notify path in [`Self::emit`]: a dead dispatch chain logs and drops
+    /// instead of failing the caller.
     ///
     /// # Panics
     /// Panics only if `serde_json::to_vec` fails for `DomainEvent`, which cannot
@@ -551,7 +603,7 @@ impl EventBus {
     pub async fn enqueue_notification(&self, event: &DomainEvent) {
         let payload = serde_json::to_vec(event)
             .expect("DomainEvent variants only contain serde-derivable types");
-        if let Err(e) = self.jobs.enqueue(QUEUE_NOTIFICATIONS, &payload).await {
+        if let Err(e) = self.jobs.enqueue(Queue::Notifications, &payload).await {
             tracing::error!(error = %e, "notification enqueue failed; dropping fanout job");
         }
     }

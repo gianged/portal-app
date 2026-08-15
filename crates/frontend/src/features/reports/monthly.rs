@@ -16,6 +16,94 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, space, typography};
 use crate::util::load::{self, Loadable};
 
+fn group_row(g: GroupReportRowDto) -> impl IntoView {
+    let row = theme::class(format!(
+        "display: grid; grid-template-columns: 1.4fr 1fr 1.1fr 0.8fr 1.3fr 0.8fr; \
+         gap: {gap}; align-items: center; padding: {p} 0; border-bottom: 1px solid {b};",
+        gap = space::D3,
+        p = space::D2,
+        b = color::BORDER,
+    ));
+    let name = theme::class(format!(
+        "font-family: {ff}; font-size: {fs}; font-weight: {fw}; color: {c};",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_SMALL,
+        fw = typography::WEIGHT_SEMIBOLD,
+        c = color::TEXT_STRONG,
+    ));
+    let cell = theme::class(format!(
+        "font-family: {ff}; font-size: {fs}; color: {c};",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_SMALL,
+        c = color::TEXT_MUTED,
+    ));
+    let progress = g.avg_project_progress;
+    let bar_wrap = theme::class("display: flex; align-items: center; gap: 6px;");
+
+    view! {
+        <div class=row>
+            <span class=name>{g.group_name}</span>
+            <span class=cell.clone()>{format!("{}/{} done", g.projects_completed, g.projects_total)}</span>
+            <div class=bar_wrap>
+                <ProgressBar value=Signal::derive(move || progress) />
+                <span class=cell.clone()>{format!("{progress}%")}</span>
+            </div>
+            <span class=cell.clone()>{format!("{} stuck", g.projects_stuck)}</span>
+            <span class=cell.clone()>
+                {format!("{}/{} ({}%)", g.requests_completed, g.requests_total, g.request_completion_pct)}
+            </span>
+            <span class=cell>{format!("{} staff", g.headcount)}</span>
+        </div>
+    }
+}
+
+fn monthly_view(data: MonthlyReportDto) -> AnyView {
+    let staff = data.staff;
+    let tickets = data.tickets;
+    let groups = data.groups;
+    let by_cat: Vec<(String, f64)> = tickets
+        .by_category
+        .iter()
+        .map(|c| (c.label.clone(), f64::from(c.count)))
+        .collect();
+    let avg_resolve = tickets
+        .avg_resolve_hours
+        .map_or_else(|| "—".to_owned(), |h| format!("{h:.1}"));
+
+    view! {
+        <Stack gap=Gap::Lg>
+            <Card>
+                <Stack gap=Gap::Md>
+                    {section_title("Staff")}
+                    <Cluster gap=Gap::Xl>
+                        {metric("Company headcount", staff.company_headcount.to_string())}
+                        {metric("New joiners", staff.new_joiners.to_string())}
+                        {metric("Deactivations", staff.deactivations.to_string())}
+                    </Cluster>
+                </Stack>
+            </Card>
+            <Card>
+                <Stack gap=Gap::Md>
+                    {section_title("IT tickets")}
+                    <Cluster gap=Gap::Xl>
+                        {metric("Created", tickets.created_in_period.to_string())}
+                        {metric("Resolved", tickets.resolved_in_period.to_string())}
+                        {metric("Avg resolve (h)", avg_resolve)}
+                    </Cluster>
+                    <BarChart data=by_cat height=160 />
+                </Stack>
+            </Card>
+            <Card>
+                <Stack gap=Gap::Sm>
+                    {section_title("Groups")}
+                    {groups.into_iter().map(group_row).collect_view()}
+                </Stack>
+            </Card>
+        </Stack>
+    }
+    .into_any()
+}
+
 /// `refresh` is bumped after a successful PDF generation so the archive reloads.
 #[component]
 pub fn MonthlyTab(refresh: RwSignal<u32>) -> impl IntoView {
@@ -117,93 +205,5 @@ pub fn MonthlyTab(refresh: RwSignal<u32>) -> impl IntoView {
                 Some(Ok(data)) => monthly_view(data),
             }}
         </Stack>
-    }
-}
-
-fn monthly_view(data: MonthlyReportDto) -> AnyView {
-    let staff = data.staff;
-    let tickets = data.tickets;
-    let groups = data.groups;
-    let by_cat: Vec<(String, f64)> = tickets
-        .by_category
-        .iter()
-        .map(|c| (c.label.clone(), f64::from(c.count)))
-        .collect();
-    let avg_resolve = tickets
-        .avg_resolve_hours
-        .map_or_else(|| "—".to_owned(), |h| format!("{h:.1}"));
-
-    view! {
-        <Stack gap=Gap::Lg>
-            <Card>
-                <Stack gap=Gap::Md>
-                    {section_title("Staff")}
-                    <Cluster gap=Gap::Xl>
-                        {metric("Company headcount", staff.company_headcount.to_string())}
-                        {metric("New joiners", staff.new_joiners.to_string())}
-                        {metric("Deactivations", staff.deactivations.to_string())}
-                    </Cluster>
-                </Stack>
-            </Card>
-            <Card>
-                <Stack gap=Gap::Md>
-                    {section_title("IT tickets")}
-                    <Cluster gap=Gap::Xl>
-                        {metric("Created", tickets.created_in_period.to_string())}
-                        {metric("Resolved", tickets.resolved_in_period.to_string())}
-                        {metric("Avg resolve (h)", avg_resolve)}
-                    </Cluster>
-                    <BarChart data=by_cat height=160 />
-                </Stack>
-            </Card>
-            <Card>
-                <Stack gap=Gap::Sm>
-                    {section_title("Groups")}
-                    {groups.into_iter().map(group_row).collect_view()}
-                </Stack>
-            </Card>
-        </Stack>
-    }
-    .into_any()
-}
-
-fn group_row(g: GroupReportRowDto) -> impl IntoView {
-    let row = theme::class(format!(
-        "display: grid; grid-template-columns: 1.4fr 1fr 1.1fr 0.8fr 1.3fr 0.8fr; \
-         gap: {gap}; align-items: center; padding: {p} 0; border-bottom: 1px solid {b};",
-        gap = space::D3,
-        p = space::D2,
-        b = color::BORDER,
-    ));
-    let name = theme::class(format!(
-        "font-family: {ff}; font-size: {fs}; font-weight: {fw}; color: {c};",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_SMALL,
-        fw = typography::WEIGHT_SEMIBOLD,
-        c = color::TEXT_STRONG,
-    ));
-    let cell = theme::class(format!(
-        "font-family: {ff}; font-size: {fs}; color: {c};",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_SMALL,
-        c = color::TEXT_MUTED,
-    ));
-    let progress = g.avg_project_progress;
-    let bar_wrap = theme::class("display: flex; align-items: center; gap: 6px;");
-
-    view! {
-        <div class=row>
-            <span class=name>{g.group_name}</span>
-            <span class=cell.clone()>{format!("{}/{} done", g.projects_completed, g.projects_total)}</span>
-            <div class=bar_wrap>
-                <ProgressBar value=Signal::derive(move || progress) />
-                <span class=cell.clone()>{format!("{progress}%")}</span>
-            </div>
-            <span class=cell.clone()>{format!("{} stuck", g.projects_stuck)}</span>
-            <span class=cell.clone()>
-                {format!("{}/{} ({}%)", g.requests_completed, g.requests_total, g.request_completion_pct)}
-            </span>
-            <span class=cell>{format!("{} staff", g.headcount)}</span>
-        </div>
     }
 }

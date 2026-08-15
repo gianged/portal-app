@@ -9,70 +9,9 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use time::OffsetDateTime;
 
-use domain::ids::UserId;
+use domain::{ids::UserId, ports::signed_url::SignedUrlVerifier};
 
 type HmacSha256 = Hmac<Sha256>;
-
-/// Signs and verifies file-download URLs with an embedded expiry, bound to the
-/// viewer they were issued for. Holds the shared HMAC key.
-pub struct SignedUrl {
-    key: Box<[u8]>,
-}
-
-impl SignedUrl {
-    #[must_use]
-    pub fn new(secret: &[u8]) -> Self {
-        Self { key: secret.into() }
-    }
-
-    /// Returns `(exp, sig)`: the Unix-seconds expiry (`now + ttl`, saturating)
-    /// and the lowercase-hex HMAC-SHA256 over `key|exp|user`.
-    #[must_use]
-    pub fn sign_for(
-        &self,
-        key: &str,
-        user: UserId,
-        ttl: Duration,
-        now: OffsetDateTime,
-    ) -> (i64, String) {
-        let ttl_secs = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
-        let exp = now.unix_timestamp().saturating_add(ttl_secs);
-        (exp, self.tag(key, exp, user))
-    }
-
-    /// Verifies `sig` against `key|exp|user` in constant time and that the link
-    /// has not expired. Returns `false` on any mismatch, malformed hex, or expiry.
-    #[must_use]
-    pub fn verify_for(
-        &self,
-        key: &str,
-        user: UserId,
-        exp: i64,
-        sig: &str,
-        now: OffsetDateTime,
-    ) -> bool {
-        if exp <= now.unix_timestamp() {
-            return false;
-        }
-        let Some(provided) = decode_hex(sig) else {
-            return false;
-        };
-        let mut mac = self.mac();
-        mac.update(message(key, exp, user).as_bytes());
-        mac.verify_slice(&provided).is_ok()
-    }
-
-    fn tag(&self, key: &str, exp: i64, user: UserId) -> String {
-        let mut mac = self.mac();
-        mac.update(message(key, exp, user).as_bytes());
-        encode_hex(&mac.finalize().into_bytes())
-    }
-
-    fn mac(&self) -> HmacSha256 {
-        // HMAC accepts a key of any length, so this never errors.
-        HmacSha256::new_from_slice(&self.key).expect("HMAC accepts any key length")
-    }
-}
 
 /// Canonical signed message; separate lines keep fields from bleeding together.
 fn message(key: &str, exp: i64, user: UserId) -> String {
@@ -96,6 +35,66 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
         .collect()
+}
+
+/// Signs and verifies file-download URLs with an embedded expiry, bound to the
+/// viewer they were issued for. Holds the shared HMAC key.
+pub struct SignedUrl {
+    key: Box<[u8]>,
+}
+
+impl SignedUrl {
+    #[must_use]
+    pub fn new(secret: &[u8]) -> Self {
+        Self { key: secret.into() }
+    }
+
+    fn mac(&self) -> HmacSha256 {
+        // HMAC accepts a key of any length, so this never errors.
+        HmacSha256::new_from_slice(&self.key).expect("HMAC accepts any key length")
+    }
+
+    fn tag(&self, key: &str, exp: i64, user: UserId) -> String {
+        let mut mac = self.mac();
+        mac.update(message(key, exp, user).as_bytes());
+        encode_hex(&mac.finalize().into_bytes())
+    }
+
+    /// Returns `(exp, sig)`: the Unix-seconds expiry (`now + ttl`, saturating)
+    /// and the lowercase-hex HMAC-SHA256 over `key|exp|user`.
+    #[must_use]
+    pub fn sign_for(
+        &self,
+        key: &str,
+        user: UserId,
+        ttl: Duration,
+        now: OffsetDateTime,
+    ) -> (i64, String) {
+        let ttl_secs = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+        let exp = now.unix_timestamp().saturating_add(ttl_secs);
+        (exp, self.tag(key, exp, user))
+    }
+}
+
+impl SignedUrlVerifier for SignedUrl {
+    fn verify_for(
+        &self,
+        key: &str,
+        user: UserId,
+        exp: i64,
+        sig: &str,
+        now: OffsetDateTime,
+    ) -> bool {
+        if exp <= now.unix_timestamp() {
+            return false;
+        }
+        let Some(provided) = decode_hex(sig) else {
+            return false;
+        };
+        let mut mac = self.mac();
+        mac.update(message(key, exp, user).as_bytes());
+        mac.verify_slice(&provided).is_ok()
+    }
 }
 
 #[cfg(test)]

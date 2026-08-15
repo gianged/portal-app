@@ -15,6 +15,7 @@ use crate::postgres::{
     mappers,
 };
 
+/// [`DayOffRepository`] over `attendance.dayoff`.
 pub struct PgDayOffRepo {
     pool: PgPool,
 }

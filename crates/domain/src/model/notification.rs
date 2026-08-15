@@ -16,6 +16,8 @@ pub struct Notification {
     pub created_at: OffsetDateTime,
 }
 
+/// The typed body of a notification. Carries only ids: the reader resolves the
+/// entities, so a payload never goes stale and never holds a secret.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NotificationPayload {

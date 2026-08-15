@@ -1,6 +1,6 @@
 //! Work-request index: the "assigned to me" table with a create dialog and a group to project cascade picker.
 
-use leptos::{prelude::*, task};
+use leptos::prelude::*;
 use leptos_router::components::A;
 use uuid::Uuid;
 
@@ -30,99 +30,35 @@ use crate::theme::{self, color, space, typography};
 use crate::util::debounce;
 use crate::util::format;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::{Invalidate, mutate};
 
-#[component]
-pub fn RequestsIndex() -> impl IntoView {
-    let status = RwSignal::new(None::<RequestStatus>);
-    let items: Loadable<Vec<RequestDto>> = Loadable::new();
-    let reload = RwSignal::new(0u32);
-    let create_open = RwSignal::new(false);
-    let search = RwSignal::new(String::new());
-    let dq = debounce::debounced(search.into(), 300);
-
-    Effect::new(move |_| {
-        let _ = reload.get();
-        let term = dq.get().trim().to_owned();
-        load::load(
-            items,
-            api::list_mine(status.get(), (!term.is_empty()).then_some(term)),
-        );
-    });
-
-    let on_status = Callback::new(move |v: String| status.set(RequestStatus::from_wire(&v)));
-    let status_value = Signal::derive(move || {
-        status
-            .get()
-            .map(RequestStatus::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    });
-    let open_create = Callback::new(move |_| create_open.set(true));
-    let created = Callback::new(move |()| reload.update(|n| *n += 1));
-    let select_wrap = theme::class("width: 170px;");
-    let search_wrap = theme::class("width: 220px;");
-
+fn progress_cell(progress: u8) -> AnyView {
+    let wrap = theme::class(format!(
+        "display: inline-flex; align-items: center; gap: {g}; min-width: 120px;",
+        g = space::D2
+    ));
+    let bar = theme::class("flex: 1; min-width: 70px;");
     view! {
-        <Stack gap=Gap::Lg>
-            <TableWrap>
-                <TableToolbar>
-                    <Stack gap=Gap::Xs>
-                        {ui::section_heading("Requests assigned to you")}
-                        {ui::subtle("Work requests where you're the assignee")}
-                    </Stack>
-                    <Cluster gap=Gap::Sm>
-                        <div class=search_wrap>
-                            <Input value=search on_input=Callback::new(move |v| search.set(v)) placeholder="Search requests…" />
-                        </div>
-                        <div class=select_wrap>
-                            <Select value=status_value on_change=on_status>
-                                <option value="">"All statuses"</option>
-                                {RequestStatus::ALL.into_iter().map(|s| view! {
-                                    <option value=s.as_str()>{s.label()}</option>
-                                }).collect_view()}
-                            </Select>
-                        </div>
-                        <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=open_create>
-                            <Icon name=IconName::Plus size=14 /> "New request"
-                        </Button>
-                    </Cluster>
-                </TableToolbar>
-                {move || match items.get() {
-                    None => load::note("Loading requests…"),
-                    Some(Err(e)) => load::load_error(&e),
-                    Some(Ok(list)) if list.is_empty() => view! {
-                        <EmptyState
-                            icon=IconName::Doc
-                            title="Nothing assigned to you"
-                            description="Requests assigned to you show up here."
-                        />
-                    }.into_any(),
-                    Some(Ok(list)) => requests_table(list),
-                }}
-            </TableWrap>
-            <CreateRequestDialog open=create_open on_created=created />
-        </Stack>
+        <span class=wrap>
+            <div class=bar>
+                <ProgressBar value=Signal::derive(move || progress) />
+            </div>
+            <span class="cell-muted">{format!("{progress}%")}</span>
+        </span>
     }
+    .into_any()
 }
 
-fn requests_table(items: Vec<RequestDto>) -> AnyView {
+fn assignee_cell(name: &str) -> AnyView {
+    let wrap = theme::class(format!(
+        "display: inline-flex; align-items: center; gap: {g};",
+        g = space::D2
+    ));
     view! {
-        <Table>
-            <thead>
-                <tr>
-                    <th>"ID"</th>
-                    <th>"Title"</th>
-                    <th>"Status"</th>
-                    <th>"Priority"</th>
-                    <th>"Progress"</th>
-                    <th>"Assignee"</th>
-                    <th>"Updated"</th>
-                </tr>
-            </thead>
-            <tbody>
-                {items.into_iter().map(request_row).collect_view()}
-            </tbody>
-        </Table>
+        <span class=wrap>
+            <Avatar name=name.to_owned() size=AvatarSize::Sm tone=format::tone_for(name) />
+            <span class="cell-strong">{name.to_owned()}</span>
+        </span>
     }
     .into_any()
 }
@@ -158,35 +94,76 @@ fn request_row(r: RequestDto) -> impl IntoView {
     }
 }
 
-fn progress_cell(progress: u8) -> AnyView {
-    let wrap = theme::class(format!(
-        "display: inline-flex; align-items: center; gap: {g}; min-width: 120px;",
-        g = space::D2
-    ));
-    let bar = theme::class("flex: 1; min-width: 70px;");
+fn requests_table(items: Vec<RequestDto>) -> AnyView {
     view! {
-        <span class=wrap>
-            <div class=bar>
-                <ProgressBar value=Signal::derive(move || progress) />
-            </div>
-            <span class="cell-muted">{format!("{progress}%")}</span>
-        </span>
+        <Table>
+            <thead>
+                <tr>
+                    <th>"ID"</th>
+                    <th>"Title"</th>
+                    <th>"Status"</th>
+                    <th>"Priority"</th>
+                    <th>"Progress"</th>
+                    <th>"Assignee"</th>
+                    <th>"Updated"</th>
+                </tr>
+            </thead>
+            <tbody>
+                {items.into_iter().map(request_row).collect_view()}
+            </tbody>
+        </Table>
     }
     .into_any()
 }
 
-fn assignee_cell(name: &str) -> AnyView {
-    let wrap = theme::class(format!(
-        "display: inline-flex; align-items: center; gap: {g};",
-        g = space::D2
-    ));
+/// Group to project cascade; writes the chosen project into `selected`.
+#[component]
+fn ProjectPicker(selected: RwSignal<Option<ProjectId>>) -> impl IntoView {
+    let groups: Loadable<Vec<GroupDto>> = Loadable::new();
+    load::load(groups, crate::features::groups::api::list());
+    let group = RwSignal::new(None::<GroupId>);
+    let projects: Loadable<Vec<ProjectDto>> = Loadable::new();
+
+    Effect::new(move |_| {
+        if let Some(g) = group.get() {
+            selected.set(None);
+            load::load(
+                projects,
+                crate::features::projects::api::list_for_owner_group(g, None),
+            );
+        }
+    });
+
+    let on_group = Callback::new(move |s: String| group.set(Uuid::parse_str(&s).ok().map(GroupId)));
+    let on_project =
+        Callback::new(move |s: String| selected.set(Uuid::parse_str(&s).ok().map(ProjectId)));
+    let group_value =
+        Signal::derive(move || group.get().map(|g| g.0.to_string()).unwrap_or_default());
+    let project_value =
+        Signal::derive(move || selected.get().map(|p| p.0.to_string()).unwrap_or_default());
+
     view! {
-        <span class=wrap>
-            <Avatar name=name.to_owned() size=AvatarSize::Sm tone=format::tone_for(name) />
-            <span class="cell-strong">{name.to_owned()}</span>
-        </span>
+        <Stack gap=Gap::Sm>
+            <Select value=group_value on_change=on_group>
+                <option value="">"Select a group…"</option>
+                {move || groups.get().and_then(Result::ok).map(|l| {
+                    l.into_iter().map(|g| {
+                        let id = g.id.0.to_string();
+                        view! { <option value=id>{g.name}</option> }
+                    }).collect_view()
+                })}
+            </Select>
+            <Select value=project_value on_change=on_project>
+                <option value="">"Select a project…"</option>
+                {move || projects.get().and_then(Result::ok).map(|l| {
+                    l.into_iter().map(|p| {
+                        let id = p.id.0.to_string();
+                        view! { <option value=id>{p.name}</option> }
+                    }).collect_view()
+                })}
+            </Select>
+        </Stack>
     }
-    .into_any()
 }
 
 #[component]
@@ -231,7 +208,6 @@ fn CreateRequestDialog(open: RwSignal<bool>, on_created: Callback<()>) -> impl I
         if !ok {
             return;
         }
-        submitting.set(true);
         let req = CreateRequestRequest {
             project_id: pid,
             title: t,
@@ -239,21 +215,20 @@ fn CreateRequestDialog(open: RwSignal<bool>, on_created: Callback<()>) -> impl I
             priority: priority.get_untracked(),
             due_at: None,
         };
-        task::spawn_local(async move {
-            match api::create(&req).await {
-                Ok(_) => {
-                    toast.success("Request created");
-                    title.set(String::new());
-                    description.set(String::new());
-                    priority.set(RequestPriority::Normal);
-                    project.set(None);
-                    open.set(false);
-                    on_created.run(());
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            submitting.set(false);
-        });
+        mutate(
+            submitting,
+            toast,
+            async move { api::create(&req).await },
+            move |_| {
+                toast.success("Request created");
+                title.set(String::new());
+                description.set(String::new());
+                priority.set(RequestPriority::Normal);
+                project.set(None);
+                open.set(false);
+                on_created.run(());
+            },
+        );
     });
 
     view! {
@@ -303,52 +278,76 @@ fn CreateRequestDialog(open: RwSignal<bool>, on_created: Callback<()>) -> impl I
     }
 }
 
-/// Group to project cascade; writes the chosen project into `selected`.
 #[component]
-fn ProjectPicker(selected: RwSignal<Option<ProjectId>>) -> impl IntoView {
-    let groups: Loadable<Vec<GroupDto>> = Loadable::new();
-    load::load(groups, crate::features::groups::api::list());
-    let group = RwSignal::new(None::<GroupId>);
-    let projects: Loadable<Vec<ProjectDto>> = Loadable::new();
+pub fn RequestsIndex() -> impl IntoView {
+    let status = RwSignal::new(None::<RequestStatus>);
+    let items: Loadable<Vec<RequestDto>> = Loadable::new();
+    let reload = Invalidate::new();
+    let create_open = RwSignal::new(false);
+    let search = RwSignal::new(String::new());
+    let dq = debounce::debounced(search.into(), 300);
 
     Effect::new(move |_| {
-        if let Some(g) = group.get() {
-            selected.set(None);
-            load::load(
-                projects,
-                crate::features::projects::api::list_for_owner_group(g, None),
-            );
-        }
+        let _ = reload.get();
+        let term = dq.get().trim().to_owned();
+        load::load(
+            items,
+            api::list_mine(status.get(), (!term.is_empty()).then_some(term)),
+        );
     });
 
-    let on_group = Callback::new(move |s: String| group.set(Uuid::parse_str(&s).ok().map(GroupId)));
-    let on_project =
-        Callback::new(move |s: String| selected.set(Uuid::parse_str(&s).ok().map(ProjectId)));
-    let group_value =
-        Signal::derive(move || group.get().map(|g| g.0.to_string()).unwrap_or_default());
-    let project_value =
-        Signal::derive(move || selected.get().map(|p| p.0.to_string()).unwrap_or_default());
+    let on_status = Callback::new(move |v: String| status.set(RequestStatus::from_wire(&v)));
+    let status_value = Signal::derive(move || {
+        status
+            .get()
+            .map(RequestStatus::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    });
+    let open_create = Callback::new(move |_| create_open.set(true));
+    let created = Callback::new(move |()| reload.bump());
+    let select_wrap = theme::class("width: 170px;");
+    let search_wrap = theme::class("width: 220px;");
 
     view! {
-        <Stack gap=Gap::Sm>
-            <Select value=group_value on_change=on_group>
-                <option value="">"Select a group…"</option>
-                {move || groups.get().and_then(Result::ok).map(|l| {
-                    l.into_iter().map(|g| {
-                        let id = g.id.0.to_string();
-                        view! { <option value=id>{g.name}</option> }
-                    }).collect_view()
-                })}
-            </Select>
-            <Select value=project_value on_change=on_project>
-                <option value="">"Select a project…"</option>
-                {move || projects.get().and_then(Result::ok).map(|l| {
-                    l.into_iter().map(|p| {
-                        let id = p.id.0.to_string();
-                        view! { <option value=id>{p.name}</option> }
-                    }).collect_view()
-                })}
-            </Select>
+        <Stack gap=Gap::Lg>
+            <TableWrap>
+                <TableToolbar>
+                    <Stack gap=Gap::Xs>
+                        {ui::section_heading("Requests assigned to you")}
+                        {ui::subtle("Work requests where you're the assignee")}
+                    </Stack>
+                    <Cluster gap=Gap::Sm>
+                        <div class=search_wrap>
+                            <Input value=search on_input=Callback::new(move |v| search.set(v)) placeholder="Search requests…" />
+                        </div>
+                        <div class=select_wrap>
+                            <Select value=status_value on_change=on_status>
+                                <option value="">"All statuses"</option>
+                                {RequestStatus::ALL.into_iter().map(|s| view! {
+                                    <option value=s.as_str()>{s.label()}</option>
+                                }).collect_view()}
+                            </Select>
+                        </div>
+                        <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=open_create>
+                            <Icon name=IconName::Plus size=14 /> "New request"
+                        </Button>
+                    </Cluster>
+                </TableToolbar>
+                {move || match items.get() {
+                    None => load::note("Loading requests…"),
+                    Some(Err(e)) => load::load_error(&e),
+                    Some(Ok(list)) if list.is_empty() => view! {
+                        <EmptyState
+                            icon=IconName::Doc
+                            title="Nothing assigned to you"
+                            description="Requests assigned to you show up here."
+                        />
+                    }.into_any(),
+                    Some(Ok(list)) => requests_table(list),
+                }}
+            </TableWrap>
+            <CreateRequestDialog open=create_open on_created=created />
         </Stack>
     }
 }

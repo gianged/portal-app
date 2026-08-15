@@ -2,7 +2,8 @@ use async_trait::async_trait;
 
 use crate::{error::RepositoryError, model::ChatAttachment};
 
-/// Postgres chat-attachment metadata; separate from the Scylla `ChatRepository` (one adapter per backend).
+/// Postgres chat-attachment metadata; separate from the Scylla
+/// `ChatRepository` (one adapter per backend).
 #[async_trait]
 pub trait ChatAttachmentRepository: Send + Sync {
     async fn save(&self, attachment: &ChatAttachment) -> Result<(), RepositoryError>;

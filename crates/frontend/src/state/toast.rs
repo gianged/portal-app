@@ -47,6 +47,25 @@ impl ToastState {
         }
     }
 
+    pub fn dismiss(&self, id: u64) {
+        self.items.update(|v| v.retain(|t| t.id != id));
+    }
+
+    fn push(&self, kind: ToastKind, title: Option<String>, message: String) {
+        let id = self.next_id.get_untracked();
+        self.next_id.set(id + 1);
+        self.items.update(|v| {
+            v.push(Toast {
+                id,
+                title,
+                message,
+                kind,
+            });
+        });
+        let this = *self;
+        set_timeout(move || this.dismiss(id), TOAST_TTL);
+    }
+
     pub fn success(&self, message: impl Into<String>) {
         self.push(ToastKind::Success, None, message.into());
     }
@@ -77,24 +96,5 @@ impl ToastState {
         }
         self.error_from(err);
         false
-    }
-
-    pub fn dismiss(&self, id: u64) {
-        self.items.update(|v| v.retain(|t| t.id != id));
-    }
-
-    fn push(&self, kind: ToastKind, title: Option<String>, message: String) {
-        let id = self.next_id.get_untracked();
-        self.next_id.set(id + 1);
-        self.items.update(|v| {
-            v.push(Toast {
-                id,
-                title,
-                message,
-                kind,
-            });
-        });
-        let this = *self;
-        set_timeout(move || this.dismiss(id), TOAST_TTL);
     }
 }

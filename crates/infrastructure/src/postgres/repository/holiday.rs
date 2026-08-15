@@ -5,6 +5,7 @@ use time::Date;
 
 use crate::postgres::mappers;
 
+/// [`HolidayRepository`] over `attendance.holidays`.
 pub struct PgHolidayRepo {
     pool: PgPool,
 }

@@ -1,6 +1,6 @@
 //! Attendance policy editor; editable for Director/HR, read-only otherwise (server is the real gate).
 
-use leptos::{prelude::*, task};
+use leptos::prelude::*;
 
 use shared::dto::policy::{BalanceExpiryPolicy, PolicyDto, UpdatePolicyRequest};
 use shared::dto::user::UserRole;
@@ -17,6 +17,7 @@ use crate::state::auth::AuthState;
 use crate::state::toast::ToastState;
 use crate::theme::{self, color, space};
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::mutate_reporting;
 
 /// Loads the current policy, then renders the editor seeded from it.
 #[component]
@@ -82,10 +83,9 @@ fn PolicyEditor(policy: PolicyDto) -> impl IntoView {
     let saving = RwSignal::new(false);
 
     let submit = Callback::new(move |_| {
-        if saving.get_untracked() || read_only {
+        if read_only {
             return;
         }
-        err.set(None);
         let parse_f64 = |s: String, field: &str| {
             s.trim()
                 .parse::<f64>()
@@ -143,17 +143,13 @@ fn PolicyEditor(policy: PolicyDto) -> impl IntoView {
             err.set(Some(e.to_string()));
             return;
         }
-        saving.set(true);
-        task::spawn_local(async move {
-            match api::update_policy(&req).await {
-                Ok(_) => toast.success("Attendance policy saved"),
-                Err(e) => {
-                    toast.error_from(&e);
-                    err.set(Some(e.to_string()));
-                }
-            }
-            saving.set(false);
-        });
+        mutate_reporting(
+            saving,
+            toast,
+            err,
+            async move { api::update_policy(&req).await },
+            move |_| toast.success("Attendance policy saved"),
+        );
     });
 
     let grid = || {

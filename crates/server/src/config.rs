@@ -1,3 +1,10 @@
+//! The only place the server reads the environment. Parsed once at startup into
+//! a typed [`Config`] that is threaded everywhere else.
+//!
+//! [`telemetry_config`] is deliberately separate and infallible, so the log
+//! sinks are up before [`from_env`] runs and a config-parse failure is itself
+//! logged rather than lost.
+
 use std::{
     env,
     net::{IpAddr, SocketAddr},
@@ -11,6 +18,10 @@ use axum::http::HeaderValue;
 use ipnet::IpNet;
 
 use infrastructure::telemetry::{LogFormat, TelemetryConfig};
+
+fn optional(key: &str, default: &str) -> String {
+    env::var(key).unwrap_or_else(|_| default.to_string())
+}
 
 /// Telemetry settings, read separately so the log sinks stand up before the rest
 /// of config is parsed (and config-parse errors are themselves logged). The
@@ -97,6 +108,45 @@ pub struct Config {
     pub trusted_proxies: Vec<IpNet>,
 }
 
+/// Default allowlist: loopback plus RFC1918 (v4) and ULA (v6) private ranges, so a
+/// deploy inside the corporate LAN and its VPN clients pass without configuration.
+const DEFAULT_IP_ALLOWLIST: &str =
+    "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7";
+
+/// Reads `var` as a comma-separated network list. Each token is a CIDR (`10.0.0.0/8`)
+/// or a bare address promoted to a host route (`/32` or `/128`). A malformed token
+/// fails startup rather than silently narrowing the gate.
+fn parse_allowlist(var: &str, default: &str) -> anyhow::Result<Vec<IpNet>> {
+    optional(var, default)
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|tok| {
+            IpNet::from_str(tok)
+                .or_else(|_| IpAddr::from_str(tok).map(IpNet::from))
+                .with_context(|| format!("invalid {var} entry: {tok}"))
+        })
+        .collect()
+}
+
+fn required(key: &str) -> anyhow::Result<String> {
+    env::var(key).with_context(|| format!("missing required env var {key}"))
+}
+
+/// [`required`] for secrets: rejects values short enough to brute-force and the
+/// `.env.example` placeholders, so a copied example file fails fast instead of
+/// shipping a publicly-known signing key.
+fn required_secret(key: &str) -> anyhow::Result<String> {
+    let value = required(key)?;
+    if value.len() < 32 || value.starts_with("change-me") {
+        anyhow::bail!(
+            "{key} must be a random secret of at least 32 bytes; generate one with \
+             `openssl rand -hex 32`"
+        );
+    }
+    Ok(value)
+}
+
 pub fn from_env() -> anyhow::Result<Config> {
     let host = optional("SERVER_HOST", "0.0.0.0");
     let port = optional("SERVER_PORT", "8090");
@@ -107,9 +157,7 @@ pub fn from_env() -> anyhow::Result<Config> {
         .parse()
         .context("invalid SERVER_GRPC_ADDR")?;
 
-    // Without a bearer token the OpenFGA API accepts unauthenticated writes to
-    // the entire authorization graph, so its absence must be an explicit,
-    // dev-only opt-in rather than a silent default.
+    // no token = unauthenticated writes to the whole authz graph; opt-in must be explicit
     let openfga_bearer_token = env::var("OPENFGA_BEARER_TOKEN")
         .ok()
         .filter(|s| !s.is_empty());
@@ -213,47 +261,4 @@ pub fn from_env() -> anyhow::Result<Config> {
         ip_allowlist,
         trusted_proxies,
     })
-}
-
-/// Default allowlist: loopback plus RFC1918 (v4) and ULA (v6) private ranges, so a
-/// deploy inside the corporate LAN and its VPN clients pass without configuration.
-const DEFAULT_IP_ALLOWLIST: &str =
-    "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7";
-
-/// Reads `var` as a comma-separated network list. Each token is a CIDR (`10.0.0.0/8`)
-/// or a bare address promoted to a host route (`/32` or `/128`). A malformed token
-/// fails startup rather than silently narrowing the gate.
-fn parse_allowlist(var: &str, default: &str) -> anyhow::Result<Vec<IpNet>> {
-    optional(var, default)
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|tok| {
-            IpNet::from_str(tok)
-                .or_else(|_| IpAddr::from_str(tok).map(IpNet::from))
-                .with_context(|| format!("invalid {var} entry: {tok}"))
-        })
-        .collect()
-}
-
-fn required(key: &str) -> anyhow::Result<String> {
-    env::var(key).with_context(|| format!("missing required env var {key}"))
-}
-
-/// [`required`] for secrets: rejects values short enough to brute-force and the
-/// `.env.example` placeholders, so a copied example file fails fast instead of
-/// shipping a publicly-known signing key.
-fn required_secret(key: &str) -> anyhow::Result<String> {
-    let value = required(key)?;
-    if value.len() < 32 || value.starts_with("change-me") {
-        anyhow::bail!(
-            "{key} must be a random secret of at least 32 bytes; generate one with \
-             `openssl rand -hex 32`"
-        );
-    }
-    Ok(value)
-}
-
-fn optional(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
 }

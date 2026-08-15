@@ -1,58 +1,20 @@
 use serde::{Deserialize, Serialize};
 use time::{Date, OffsetDateTime};
 
-use crate::dto::{common::UserSummaryDto, ids::DayOffId};
+use crate::dto::{common::UserSummaryDto, ids::DayOffId, wire_enum};
 
-/// Mirrors `domain::model::DayOffKind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DayOffKind {
-    AnnualLeave,
-    SickLeave,
-    UnpaidLeave,
-    Remote,
-    Other,
+wire_enum! {
+    /// Mirrors `domain::model::DayOffKind`.
+    DayOffKind {
+        AnnualLeave => "annual_leave" | "Annual leave",
+        SickLeave => "sick_leave" | "Sick leave",
+        UnpaidLeave => "unpaid_leave" | "Unpaid leave",
+        Remote => "remote" | "Remote",
+        Other => "other" | "Other",
+    }
 }
 
 impl DayOffKind {
-    /// Every variant, for building select options.
-    pub const ALL: [Self; 5] = [
-        Self::AnnualLeave,
-        Self::SickLeave,
-        Self::UnpaidLeave,
-        Self::Remote,
-        Self::Other,
-    ];
-
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::AnnualLeave => "Annual leave",
-            Self::SickLeave => "Sick leave",
-            Self::UnpaidLeave => "Unpaid leave",
-            Self::Remote => "Remote",
-            Self::Other => "Other",
-        }
-    }
-
-    /// Canonical wire string (the serde `snake_case` tag).
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AnnualLeave => "annual_leave",
-            Self::SickLeave => "sick_leave",
-            Self::UnpaidLeave => "unpaid_leave",
-            Self::Remote => "remote",
-            Self::Other => "other",
-        }
-    }
-
-    /// Parses a wire string produced by [`Self::as_str`].
-    #[must_use]
-    pub fn from_wire(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|v| v.as_str() == s)
-    }
-
     /// Annual leave needs leader then HR; everything else is leader-only.
     #[must_use]
     pub fn requires_hr_approval(self) -> bool {
@@ -143,20 +105,4 @@ pub struct DecideDayOffRequest {
     pub approve: bool,
     #[serde(default)]
     pub note: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::DayOffKind;
-
-    #[test]
-    fn wire_helpers_match_serde() {
-        for k in DayOffKind::ALL {
-            assert_eq!(
-                serde_json::to_string(&k).unwrap(),
-                format!("\"{}\"", k.as_str())
-            );
-            assert_eq!(DayOffKind::from_wire(k.as_str()), Some(k));
-        }
-    }
 }

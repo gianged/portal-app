@@ -1,3 +1,10 @@
+//! Data-access ports, one trait per aggregate, re-exported flat so call sites
+//! read `use domain::repository::UserRepository`. Implemented in
+//! `infrastructure`; every method returns [`RepositoryError`](crate::error::RepositoryError).
+//!
+//! Writes that must be audited take an `outbox: &[OutboxRecord]` argument and
+//! commit it in the same transaction as the entity row.
+
 mod audit;
 mod chat;
 mod chat_attachment;
@@ -20,7 +27,7 @@ mod ticket;
 mod user;
 
 pub use audit::AuditRepository;
-pub use chat::ChatRepository;
+pub use chat::{AnnouncementRepository, ChannelRepository, MessageRepository};
 pub use chat_attachment::ChatAttachmentRepository;
 pub use comment::CommentRepository;
 pub use daily_report::DailyReportRepository;

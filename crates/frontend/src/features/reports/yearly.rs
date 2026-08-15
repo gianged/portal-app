@@ -16,95 +16,6 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, typography};
 use crate::util::load::{self, Loadable};
 
-/// `refresh` is bumped after a successful PDF generation so the archive reloads.
-#[component]
-pub fn YearlyTab(refresh: RwSignal<u32>) -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let now = OffsetDateTime::now_utc();
-    let year = RwSignal::new(now.year());
-    let report: Loadable<YearlyReportDto> = Loadable::new();
-    let download = RwSignal::new(None::<String>);
-    let generating = RwSignal::new(false);
-
-    Effect::new(move |_| {
-        download.set(None);
-        load::load(report, api::yearly(year.get()));
-    });
-
-    let year_value = Signal::derive(move || year.get().to_string());
-    let on_year = Callback::new(move |s: String| {
-        if let Ok(y) = s.parse::<i32>() {
-            year.set(y);
-        }
-    });
-    let years: Vec<i32> = {
-        let cur = now.year();
-        (cur - 5..=cur).rev().collect()
-    };
-
-    let on_download = Callback::new(move |_| {
-        if generating.get_untracked() {
-            return;
-        }
-        generating.set(true);
-        let y = year.get_untracked();
-        task::spawn_local(async move {
-            match api::generate_yearly(y).await {
-                Ok(summary) => {
-                    download.set(Some(summary.download_url));
-                    refresh.update(|n| *n += 1);
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            generating.set(false);
-        });
-    });
-
-    let year_wrap = theme::class("width: 120px;");
-    let link_cls = theme::class(format!(
-        "font-family: {ff}; font-size: {fs}; color: {c}; font-weight: {fw};",
-        ff = typography::FONT_SANS,
-        fs = typography::TEXT_SMALL,
-        c = color::ACCENT,
-        fw = typography::WEIGHT_MEDIUM,
-    ));
-
-    view! {
-        <Stack gap=Gap::Lg>
-            <Cluster gap=Gap::Sm>
-                <div class=year_wrap>
-                    <Select value=year_value on_change=on_year>
-                        {years
-                            .into_iter()
-                            .map(|y| view! { <option value=y.to_string()>{y}</option> })
-                            .collect_view()}
-                    </Select>
-                </div>
-                <Button
-                    variant=ButtonVariant::Primary
-                    size=ButtonSize::Sm
-                    on_click=on_download
-                    disabled=Signal::derive(move || generating.get())
-                >
-                    <Icon name=IconName::Doc size=14 />
-                    {move || if generating.get() { "Generating…" } else { "Generate PDF" }}
-                </Button>
-                {move || {
-                    download
-                        .get()
-                        .map(|url| view! { <a class=link_cls.clone() href=url target="_blank" rel="noopener">"Download PDF"</a> })
-                }}
-            </Cluster>
-
-            {move || match report.get() {
-                None => load::note("Loading report…"),
-                Some(Err(e)) => load::load_error(&e),
-                Some(Ok(data)) => yearly_view(&data),
-            }}
-        </Stack>
-    }
-}
-
 fn month_labels() -> Vec<String> {
     (1..=12u8).map(|m| month_abbr(m).to_owned()).collect()
 }
@@ -194,4 +105,93 @@ fn yearly_view(data: &YearlyReportDto) -> AnyView {
         </Stack>
     }
     .into_any()
+}
+
+/// `refresh` is bumped after a successful PDF generation so the archive reloads.
+#[component]
+pub fn YearlyTab(refresh: RwSignal<u32>) -> impl IntoView {
+    let toast = use_context::<ToastState>().expect("ToastState context");
+    let now = OffsetDateTime::now_utc();
+    let year = RwSignal::new(now.year());
+    let report: Loadable<YearlyReportDto> = Loadable::new();
+    let download = RwSignal::new(None::<String>);
+    let generating = RwSignal::new(false);
+
+    Effect::new(move |_| {
+        download.set(None);
+        load::load(report, api::yearly(year.get()));
+    });
+
+    let year_value = Signal::derive(move || year.get().to_string());
+    let on_year = Callback::new(move |s: String| {
+        if let Ok(y) = s.parse::<i32>() {
+            year.set(y);
+        }
+    });
+    let years: Vec<i32> = {
+        let cur = now.year();
+        (cur - 5..=cur).rev().collect()
+    };
+
+    let on_download = Callback::new(move |_| {
+        if generating.get_untracked() {
+            return;
+        }
+        generating.set(true);
+        let y = year.get_untracked();
+        task::spawn_local(async move {
+            match api::generate_yearly(y).await {
+                Ok(summary) => {
+                    download.set(Some(summary.download_url));
+                    refresh.update(|n| *n += 1);
+                }
+                Err(e) => toast.error_from(&e),
+            }
+            generating.set(false);
+        });
+    });
+
+    let year_wrap = theme::class("width: 120px;");
+    let link_cls = theme::class(format!(
+        "font-family: {ff}; font-size: {fs}; color: {c}; font-weight: {fw};",
+        ff = typography::FONT_SANS,
+        fs = typography::TEXT_SMALL,
+        c = color::ACCENT,
+        fw = typography::WEIGHT_MEDIUM,
+    ));
+
+    view! {
+        <Stack gap=Gap::Lg>
+            <Cluster gap=Gap::Sm>
+                <div class=year_wrap>
+                    <Select value=year_value on_change=on_year>
+                        {years
+                            .into_iter()
+                            .map(|y| view! { <option value=y.to_string()>{y}</option> })
+                            .collect_view()}
+                    </Select>
+                </div>
+                <Button
+                    variant=ButtonVariant::Primary
+                    size=ButtonSize::Sm
+                    on_click=on_download
+                    disabled=Signal::derive(move || generating.get())
+                >
+                    <Icon name=IconName::Doc size=14 />
+                    {move || if generating.get() { "Generating…" } else { "Generate PDF" }}
+                </Button>
+                {move || {
+                    download
+                        .get()
+                        .map(|url| view! { <a class=link_cls.clone() href=url target="_blank" rel="noopener">"Download PDF"</a> })
+                }}
+            </Cluster>
+
+            {move || match report.get() {
+                None => load::note("Loading report…"),
+                Some(Err(e)) => load::load_error(&e),
+                Some(Ok(data)) => yearly_view(&data),
+            }}
+        </Stack>
+    }
 }

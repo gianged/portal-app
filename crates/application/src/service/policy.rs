@@ -74,7 +74,7 @@ impl PolicyService {
     ///
     /// # Errors
     /// Returns `Forbidden` if the actor is not an admin, `Validation` if the policy
-    /// is invalid, or a repository / event error if a backend is unavailable.
+    /// is invalid, or a repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn update(
         &self,

@@ -15,6 +15,8 @@ use crate::postgres::{
     mappers, outbox,
 };
 
+/// [`UserRepository`] over `auth.users`. Deactivated users stay resolvable by
+/// id for historical records but drop out of `list_active`.
 pub struct PgUserRepo {
     pool: PgPool,
 }

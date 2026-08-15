@@ -2,8 +2,9 @@
 //!
 //! `shared` cannot depend on `domain` (it targets wasm), so the orphan rule rules
 //! out `impl From`. These free functions are the one place projection lives;
-//! handlers map here and never leak domain types over HTTP. Denormalized DTOs that
-//! embed `UserSummaryDto` take the resolved summary as an argument; see `crate::resolve`.
+//! handlers map here and never leak domain types over HTTP. Denormalized DTOs
+//! that embed `UserSummaryDto` take the resolved summary as an argument; see
+//! `crate::resolve`.
 //!
 //! Split by entity into submodules and re-exported here so call sites stay
 //! `dto::<fn>`; id projections and the `id_map!` macro live in this parent.
@@ -86,9 +87,7 @@ pub use self::{
     },
 };
 
-//
-// Domain and wire id newtypes mirror each other one-for-one; both wrap `Uuid`.
-// Not every id is projected by a current route, so the maps carry `allow(dead_code)`.
+// not every id is projected by a current route, hence `allow(dead_code)`
 
 macro_rules! id_map {
     ($fn:ident, $ty:ident) => {

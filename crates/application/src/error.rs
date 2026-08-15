@@ -1,3 +1,9 @@
+//! The boundary error type. Every `application` method returns [`Error`]; the
+//! composition roots translate it once - `server::error` to an HTTP status plus
+//! a `{code, message}` body, the job handlers to a retry or an abort. Port
+//! errors from `domain` arrive through `#[from]` conversions, so a service
+//! never matches on a backend failure itself.
+
 use std::fmt;
 
 use domain::error::{
@@ -6,6 +12,8 @@ use domain::error::{
 };
 use thiserror::Error;
 
+/// What a use case can fail with. The first four variants are decisions this
+/// layer made; the rest are port failures passed through.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("entity not found: {0}")]

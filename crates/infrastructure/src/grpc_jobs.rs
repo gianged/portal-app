@@ -11,7 +11,10 @@ use proto::{
     },
 };
 
-use domain::{error::JobError, ports::job_queue::JobQueue};
+use domain::{
+    error::JobError,
+    ports::job_queue::{JobQueue, Queue},
+};
 
 use crate::telemetry;
 
@@ -39,10 +42,10 @@ impl GrpcJobQueue {
 #[async_trait]
 impl JobQueue for GrpcJobQueue {
     #[tracing::instrument(skip_all)]
-    async fn enqueue(&self, queue: &str, payload: &[u8]) -> Result<(), JobError> {
+    async fn enqueue(&self, queue: Queue, payload: &[u8]) -> Result<(), JobError> {
         let mut client = self.client.clone();
         let request = Request::new(EnqueueRequest {
-            queue: queue.to_owned(),
+            queue: queue.as_str().to_owned(),
             payload: payload.to_vec(),
             traceparent: telemetry::current_traceparent().unwrap_or_default(),
         });

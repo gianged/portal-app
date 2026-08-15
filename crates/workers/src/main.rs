@@ -18,12 +18,12 @@ mod uploads;
 
 #[cfg(not(unix))]
 use std::future;
-use std::{process, time::Duration};
+use std::{process, thread, time::Duration};
 
 use apalis::prelude::*;
 #[cfg(unix)]
 use tokio::signal::unix::{self, SignalKind};
-use tokio::{signal, time};
+use tokio::{runtime, signal, time};
 
 use application::resilience;
 use infrastructure::telemetry;
@@ -33,24 +33,44 @@ use crate::{bootstrap::WorkerContext, grpc::GrpcJobs, job_spool::JobSpoolDrainer
 /// Grace after the shutdown signal before the watchdog forces exit.
 const FORCE_EXIT_GRACE: Duration = Duration::from_secs(3);
 
-fn main() -> anyhow::Result<()> {
-    std::thread::Builder::new()
-        .name("workers-main".to_owned())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(run())
-        })?
-        .join()
-        .expect("workers thread panicked")
+/// Resolves on the first shutdown signal: Ctrl-C on every platform, plus
+/// `SIGTERM` on Unix (the orchestrator's stop signal).
+pub(crate) async fn wait_for_shutdown() {
+    let ctrl_c = async {
+        if let Err(error) = signal::ctrl_c().await {
+            tracing::error!(%error, "failed to install Ctrl-C handler");
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match unix::signal(SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => tracing::error!(%error, "failed to install SIGTERM handler"),
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+/// Force-exits [`FORCE_EXIT_GRACE`] after the signal so a shutdown reliably
+/// stops the process.
+async fn force_exit_watchdog() {
+    wait_for_shutdown().await;
+    time::sleep(FORCE_EXIT_GRACE).await;
+    process::exit(0);
 }
 
 async fn run() -> anyhow::Result<()> {
     // Populate the process env from the repo-root .env before config is parsed.
     dotenvy::dotenv().ok();
-    // Capture panics as structured logs, then stand up the log sinks; the guard keeps the file-writer flush thread alive.
+    // guard keeps the file-writer flush thread alive
     telemetry::install_panic_hook();
     let _log_guard = telemetry::init(&config::telemetry_config());
 
@@ -73,11 +93,10 @@ async fn run() -> anyhow::Result<()> {
         pg_breaker,
         chat_drainer,
         job_spool,
+        job_dead_letter,
     } = bootstrap::build(&cfg).await?;
 
-    // Internal gRPC ingest (+ standard health service), alongside the Monitor.
-    // Shares the shutdown signal; a crash is logged, the direct apalis hop and
-    // the job spool keep dispatch alive while it is down.
+    // grpc crash tolerated: direct apalis hop and job spool keep dispatch alive
     {
         let jobs_service = GrpcJobs::new(
             storage.clone(),
@@ -97,6 +116,7 @@ async fn run() -> anyhow::Result<()> {
     {
         let drainer = JobSpoolDrainer::new(
             job_spool,
+            job_dead_letter,
             storage.clone(),
             email_storage.clone(),
             repair_storage.clone(),
@@ -114,7 +134,7 @@ async fn run() -> anyhow::Result<()> {
         });
     }
 
-    // Periodic maintenance loops run alongside the queue consumer; supervised so a panic restarts the loop with backoff.
+    // supervised: panic restarts the loop with backoff
     {
         let m = maintenance.clone();
         let (retention, interval) = (cfg.notification_retention, cfg.cleanup_interval);
@@ -134,12 +154,10 @@ async fn run() -> anyhow::Result<()> {
             ticket_autoclose::run(m.clone(), window, interval)
         });
     }
-    // Chat spool drainer: replays optimistically-acked batches that couldn't reach
-    // Scylla, paced by the Scylla breaker so a revived backend isn't flooded.
+    // paced by the Scylla breaker so a revived backend isn't flooded
     resilience::supervise("chat-drainer", move || chat_drainer.clone().run());
 
-    // Audit outbox projector: polls audit.outbox_events and projects entries
-    // into the audit log, exactly-once via the event_id dedup.
+    // audit outbox -> audit log, exactly-once via event_id dedup
     {
         let projector = audit_projector.clone();
         resilience::supervise("audit-outbox", move || outbox::run(projector.clone()));
@@ -157,7 +175,7 @@ async fn run() -> anyhow::Result<()> {
         drop((report, email_queue));
     }
 
-    // Daily leave-balance expiry sweep: warns on near-expiry grants and lapses expired ones (recording work % per policy).
+    // warns on near-expiry grants, lapses expired ones per policy work %
     if cfg.leave_expiry_enabled {
         let leave = leave.clone();
         let interval = cfg.leave_expiry_interval;
@@ -169,7 +187,7 @@ async fn run() -> anyhow::Result<()> {
         drop(leave);
     }
 
-    // Month-end flex reconciliation: warns users whose approved flex hours don't net to the expected monthly total.
+    // warns users whose approved flex hours miss the expected monthly total
     if cfg.flex_recon_enabled {
         let flex = flex.clone();
         let interval = cfg.flex_recon_interval;
@@ -181,8 +199,7 @@ async fn run() -> anyhow::Result<()> {
         drop(flex);
     }
 
-    // One worker per durable queue; separate queues keep a notification retry from re-running the audit projector.
-    // The Postgres breaker gates both PG-writing handlers, returning a retryable error while open.
+    // separate queues: a notification retry must not re-run the audit projector
     let notify_worker = WorkerBuilder::new("notifications")
         .data(fanout)
         .data(pg_breaker.clone())
@@ -217,35 +234,16 @@ async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Force-exits [`FORCE_EXIT_GRACE`] after the signal so a shutdown reliably stops the process.
-async fn force_exit_watchdog() {
-    wait_for_shutdown().await;
-    time::sleep(FORCE_EXIT_GRACE).await;
-    process::exit(0);
-}
-
-/// Resolves on the first shutdown signal: Ctrl-C on every platform, plus
-/// `SIGTERM` on Unix (the orchestrator's stop signal).
-pub(crate) async fn wait_for_shutdown() {
-    let ctrl_c = async {
-        if let Err(error) = signal::ctrl_c().await {
-            tracing::error!(%error, "failed to install Ctrl-C handler");
-        }
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        match unix::signal(SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(error) => tracing::error!(%error, "failed to install SIGTERM handler"),
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
-    }
+fn main() -> anyhow::Result<()> {
+    thread::Builder::new()
+        .name("workers-main".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(run())
+        })?
+        .join()
+        .expect("workers thread panicked")
 }

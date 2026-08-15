@@ -54,6 +54,51 @@ pub enum WsSignal {
     },
 }
 
+/// Forwards one topic's backend feed into its broadcast channel, reconnecting
+/// with backoff. Send errors (no receivers) are ignored: an idle topic simply
+/// drops payloads.
+async fn pump(subscriber: Arc<dyn EventSubscriber>, topic: String, tx: Sender<Vec<u8>>) {
+    let mut delay = Duration::from_millis(500);
+    loop {
+        match subscriber.subscribe(&topic).await {
+            Ok(mut sub) => {
+                while let Some(payload) = sub.next().await {
+                    // Traffic proves the feed is healthy; reset the backoff.
+                    delay = Duration::from_millis(500);
+                    let _ = tx.send(payload);
+                }
+                tracing::warn!(topic = %topic, "realtime hub: subscription ended, reconnecting");
+            }
+            Err(e) => {
+                tracing::warn!(topic = %topic, error = %e, "realtime hub: subscribe failed, retrying");
+            }
+        }
+        time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// One upstream subscription per topic, shared by every connection.
+struct Hub {
+    subscriber: Arc<dyn EventSubscriber>,
+    topics: Mutex<HashMap<String, Sender<Vec<u8>>>>,
+}
+
+impl Hub {
+    /// Returns a receiver for `topic`, spawning the topic's pump on first use.
+    /// Pumps live for the process lifetime (the topic set is small and fixed).
+    async fn receiver(&self, topic: &str) -> Receiver<Vec<u8>> {
+        let mut topics = self.topics.lock().await;
+        if let Some(tx) = topics.get(topic) {
+            return tx.subscribe();
+        }
+        let (tx, rx) = broadcast::channel(HUB_BUFFER);
+        topics.insert(topic.to_owned(), tx.clone());
+        tokio::spawn(pump(self.subscriber.clone(), topic.to_owned(), tx));
+        rx
+    }
+}
+
 /// Shared handle stored in `AppState`: the publisher for the ephemeral plane
 /// plus the topic hub used to open per-connection feeds.
 #[derive(Clone)]
@@ -95,9 +140,7 @@ impl Realtime {
             loop {
                 match rx.recv().await {
                     Ok(payload) => return Some((payload, rx)),
-                    // Slow consumer: skip ahead. Missed chat frames are
-                    // recoverable via REST history; revocation is re-checked on
-                    // the connection heartbeat.
+                    // skip ahead: missed frames recoverable via REST, revocation re-checked on heartbeat
                     Err(RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "realtime hub: consumer lagged");
                     }
@@ -105,50 +148,5 @@ impl Realtime {
                 }
             }
         }))
-    }
-}
-
-/// One upstream subscription per topic, shared by every connection.
-struct Hub {
-    subscriber: Arc<dyn EventSubscriber>,
-    topics: Mutex<HashMap<String, Sender<Vec<u8>>>>,
-}
-
-impl Hub {
-    /// Returns a receiver for `topic`, spawning the topic's pump on first use.
-    /// Pumps live for the process lifetime (the topic set is small and fixed).
-    async fn receiver(&self, topic: &str) -> Receiver<Vec<u8>> {
-        let mut topics = self.topics.lock().await;
-        if let Some(tx) = topics.get(topic) {
-            return tx.subscribe();
-        }
-        let (tx, rx) = broadcast::channel(HUB_BUFFER);
-        topics.insert(topic.to_owned(), tx.clone());
-        tokio::spawn(pump(self.subscriber.clone(), topic.to_owned(), tx));
-        rx
-    }
-}
-
-/// Forwards one topic's backend feed into its broadcast channel, reconnecting
-/// with backoff. Send errors (no receivers) are ignored: an idle topic simply
-/// drops payloads.
-async fn pump(subscriber: Arc<dyn EventSubscriber>, topic: String, tx: Sender<Vec<u8>>) {
-    let mut delay = Duration::from_millis(500);
-    loop {
-        match subscriber.subscribe(&topic).await {
-            Ok(mut sub) => {
-                while let Some(payload) = sub.next().await {
-                    // Traffic proves the feed is healthy; reset the backoff.
-                    delay = Duration::from_millis(500);
-                    let _ = tx.send(payload);
-                }
-                tracing::warn!(topic = %topic, "realtime hub: subscription ended, reconnecting");
-            }
-            Err(e) => {
-                tracing::warn!(topic = %topic, error = %e, "realtime hub: subscribe failed, retrying");
-            }
-        }
-        time::sleep(delay).await;
-        delay = (delay * 2).min(Duration::from_secs(30));
     }
 }

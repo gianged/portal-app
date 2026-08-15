@@ -38,6 +38,16 @@ impl AuthState {
         self.user.with(Option::is_some)
     }
 
+    fn has_role_in(&self, group: GroupId, pred: impl Fn(GroupRole) -> bool) -> bool {
+        self.user.with_untracked(|u| {
+            u.as_ref().is_some_and(|x| {
+                x.memberships
+                    .iter()
+                    .any(|m| m.group_id == group && pred(m.role))
+            })
+        })
+    }
+
     /// Whether the signed-in user leads `group`. Untracked read.
     #[must_use]
     pub fn is_leader_of(&self, group: GroupId) -> bool {
@@ -58,16 +68,6 @@ impl AuthState {
     pub fn leads_or_subleads(&self, group: GroupId) -> bool {
         self.has_role_in(group, |r| {
             matches!(r, GroupRole::Leader | GroupRole::SubLeader)
-        })
-    }
-
-    fn has_role_in(&self, group: GroupId, pred: impl Fn(GroupRole) -> bool) -> bool {
-        self.user.with_untracked(|u| {
-            u.as_ref().is_some_and(|x| {
-                x.memberships
-                    .iter()
-                    .any(|m| m.group_id == group && pred(m.role))
-            })
         })
     }
 }

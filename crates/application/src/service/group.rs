@@ -6,7 +6,7 @@ use std::{
 use domain::{
     ids::{ChannelId, GroupId, MembershipId, UserId},
     model::{Channel, ChannelKind, Group, GroupChannel, GroupRole, Membership, ProjectStatus},
-    repository::{ChatRepository, GroupRepository, ProjectRepository},
+    repository::{ChannelRepository, GroupRepository, ProjectRepository},
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -15,16 +15,21 @@ use crate::{
     commands::group::{AddMembershipCommand, CreateGroupCommand, UpdateGroupMetadataCommand},
     error::{ConflictCode, Error, Result},
     events::{DomainEvent, EventBus},
-    permissions::Permissions,
+    permissions::{AccessProvisioner, Permissions},
     repair::{Created, Repair, RepairJob},
     resilience,
 };
 
+/// Groups, their memberships, and the group chat channel that comes with each.
+/// HR-gated. Every membership change is mirrored into the org graph, so a role
+/// edit here is what makes a project or channel readable there; the failures
+/// that mirror land on the repair queue rather than blocking the write.
 pub struct GroupService {
     groups: Arc<dyn GroupRepository>,
     projects: Arc<dyn ProjectRepository>,
-    chats: Arc<dyn ChatRepository>,
+    chats: Arc<dyn ChannelRepository>,
     perms: Arc<Permissions>,
+    access: Arc<AccessProvisioner>,
     events: Arc<EventBus>,
     repair: Arc<Repair>,
     /// Memoized id of the single IT group, a stable org invariant. Populated on
@@ -37,8 +42,9 @@ impl GroupService {
     pub fn new(
         groups: Arc<dyn GroupRepository>,
         projects: Arc<dyn ProjectRepository>,
-        chats: Arc<dyn ChatRepository>,
+        chats: Arc<dyn ChannelRepository>,
         perms: Arc<Permissions>,
+        access: Arc<AccessProvisioner>,
         events: Arc<EventBus>,
         repair: Arc<Repair>,
     ) -> Self {
@@ -47,17 +53,43 @@ impl GroupService {
             projects,
             chats,
             perms,
+            access,
             events,
             repair,
             it_group: OnceLock::new(),
         }
     }
 
+    /// Find-or-create the group's chat channel; idempotent across repair re-runs.
+    async fn ensure_group_channel(&self, group: &Group) -> Result<ChannelId> {
+        if let Some(channel) = self.chats.find_group_channel(group.id).await? {
+            return Ok(channel.id());
+        }
+        let id = ChannelId(Uuid::now_v7());
+        let channel = Channel::Group(GroupChannel {
+            id,
+            group_id: group.id,
+            name: group.name.clone(),
+            created_at: OffsetDateTime::now_utc(),
+        });
+        self.chats.save_channel(&channel).await?;
+        Ok(id)
+    }
+
+    /// Channel row + company/channel tuples; the same logic the repair re-runs.
+    async fn provision_group(&self, group: &Group) -> Result<()> {
+        let channel_id = self.ensure_group_channel(group).await?;
+        // OpenFGA: group + channel tied to company singleton so Director branches resolve
+        self.access.grant_group_created(group.id).await?;
+        self.access
+            .grant_group_channel_created(group.id, channel_id)
+            .await
+    }
+
     /// Creates a group and its group channel.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not HR, or a repository error if the
-    /// datastore or authz backend is unavailable.
+    /// Returns `Forbidden` if the actor is not HR, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn create_group(
         &self,
@@ -100,36 +132,8 @@ impl GroupService {
         })
     }
 
-    /// Channel row + company/channel tuples; the same logic the repair re-runs.
-    async fn provision_group(&self, group: &Group) -> Result<()> {
-        let channel_id = self.ensure_group_channel(group).await?;
-        // OpenFGA: tie the group and its channel to the company singleton so the
-        // org-wide (Director) viewer branches resolve.
-        self.perms.grant_group_created(group.id).await?;
-        self.perms
-            .grant_group_channel_created(group.id, channel_id)
-            .await
-    }
-
-    /// Find-or-create the group's chat channel; idempotent across repair re-runs.
-    async fn ensure_group_channel(&self, group: &Group) -> Result<ChannelId> {
-        if let Some(channel) = self.chats.find_group_channel(group.id).await? {
-            return Ok(channel.id());
-        }
-        let id = ChannelId(Uuid::now_v7());
-        let channel = Channel::Group(GroupChannel {
-            id,
-            group_id: group.id,
-            name: group.name.clone(),
-            created_at: OffsetDateTime::now_utc(),
-        });
-        self.chats.save_channel(&channel).await?;
-        Ok(id)
-    }
-
     async fn subscribe_group_channel(&self, group_id: GroupId, user_id: UserId) -> Result<()> {
-        // Subscribe the member to the group channel so it appears in their
-        // channel list (channels_by_user is per-user denormalised in Scylla).
+        // channels_by_user is per-user denormalised in Scylla; needs an explicit subscribe
         if let Some(channel) = self.chats.find_group_channel(group_id).await? {
             self.chats
                 .subscribe_member(user_id, channel.id(), ChannelKind::Group)
@@ -145,13 +149,25 @@ impl GroupService {
         Ok(())
     }
 
+    /// Archived groups lose org-wide visibility: company + channel tuples go.
+    /// Member role tuples stay so historical projects remain readable.
+    async fn purge_group_access(&self, group_id: GroupId) -> Result<()> {
+        self.access.revoke_group_created(group_id).await?;
+        if let Some(channel) = self.chats.find_group_channel(group_id).await? {
+            self.access
+                .revoke_group_channel_created(group_id, channel.id())
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Archives a group (soft delete): the row stays for history, but the group
     /// disappears from active queries and loses its org-wide tuples.
     ///
     /// # Errors
     /// Returns `Forbidden` if the actor is not HR, `NotFound` if the group does
     /// not exist, `Conflict` if the group still owns active projects, or a
-    /// repository error if the datastore is unavailable.
+    /// repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, group_id = ?group_id))]
     pub async fn delete_group(&self, actor: UserId, group_id: GroupId) -> Result<()> {
         self.perms.require_hr(actor).await?;
@@ -199,16 +215,19 @@ impl GroupService {
         Ok(())
     }
 
-    /// Archived groups lose org-wide visibility: company + channel tuples go.
-    /// Member role tuples stay so historical projects remain readable.
-    async fn purge_group_access(&self, group_id: GroupId) -> Result<()> {
-        self.perms.revoke_group_created(group_id).await?;
-        if let Some(channel) = self.chats.find_group_channel(group_id).await? {
-            self.perms
-                .revoke_group_channel_created(group_id, channel.id())
-                .await?;
-        }
-        Ok(())
+    async fn active_leader_exists(&self, group_id: GroupId) -> Result<bool> {
+        let memberships = self.groups.list_memberships_for_group(group_id).await?;
+        Ok(memberships
+            .iter()
+            .any(|m| m.is_active() && m.role == GroupRole::Leader))
+    }
+
+    async fn count_active_leaders(&self, group_id: GroupId) -> Result<usize> {
+        let memberships = self.groups.list_memberships_for_group(group_id).await?;
+        Ok(memberships
+            .iter()
+            .filter(|m| m.is_active() && m.role == GroupRole::Leader)
+            .count())
     }
 
     /// Adds a user to a group with the requested role, reactivating a previously
@@ -217,8 +236,7 @@ impl GroupService {
     /// # Errors
     /// Returns `Forbidden` if the actor is not HR, `NotFound` if the group does
     /// not exist, `Conflict` if the user is already an active member or the role
-    /// is `Leader` while the group already has one, or a repository error if the
-    /// datastore or authz backend is unavailable.
+    /// is `Leader` while the group already has one, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn add_membership(
         &self,
@@ -246,8 +264,7 @@ impl GroupService {
                 return Err(Error::Conflict(ConflictCode::GroupAlreadyHasLeader));
             }
 
-            // A deactivated row is reactivated in place: the (group_id, user_id)
-            // unique constraint forbids inserting a second one.
+            // reactivate in place: (group_id, user_id) unique constraint forbids a second row
             let membership = match existing {
                 Some(mut m) => {
                     m.rejoin(cmd.role, now);
@@ -283,7 +300,7 @@ impl GroupService {
         let granted = self
             .repair
             .ensure(
-                self.perms.grant_group_membership(&membership).await,
+                self.access.grant_group_membership(&membership).await,
                 RepairJob::SyncMembership {
                     group_id: cmd.group_id,
                     user_id: cmd.user_id,
@@ -314,7 +331,7 @@ impl GroupService {
     /// Returns `Forbidden` if the actor is not HR, `NotFound` if the membership
     /// does not exist, `Conflict` if the membership is inactive, the change would
     /// demote the last leader, or the group already has a leader when promoting,
-    /// a repository error if the datastore or authz backend is unavailable.
+    /// or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, group_id = ?group_id, user_id = ?user_id))]
     pub async fn change_role(
         &self,
@@ -369,7 +386,7 @@ impl GroupService {
         }
         self.repair
             .ensure(
-                self.perms
+                self.access
                     .sync_group_role(user_id, group_id, Some(membership.role))
                     .await,
                 RepairJob::SyncMembership { group_id, user_id },
@@ -394,8 +411,7 @@ impl GroupService {
     /// # Errors
     /// Returns `Forbidden` if the actor is not HR, `NotFound` if the membership
     /// does not exist, `Conflict` if the member is the last leader (transfer
-    /// leadership first), a repository error if the datastore or authz backend is
-    /// unavailable.
+    /// leadership first), or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, group_id = ?group_id, user_id = ?user_id))]
     pub async fn deactivate_membership(
         &self,
@@ -441,7 +457,7 @@ impl GroupService {
         };
         self.repair
             .ensure(
-                self.perms.sync_group_role(user_id, group_id, None).await,
+                self.access.sync_group_role(user_id, group_id, None).await,
                 RepairJob::SyncMembership { group_id, user_id },
             )
             .await;
@@ -468,8 +484,8 @@ impl GroupService {
     /// # Errors
     /// Returns `Forbidden` if the actor is not HR, `Validation` if the source and
     /// target are the same user, `NotFound` if either membership does not exist,
-    /// `Conflict` if the source is not an active leader or the target is inactive,
-    /// a repository error if the datastore or authz backend is unavailable.
+    /// `Conflict` if the source is not an active leader or the target is
+    /// inactive, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, group_id = ?group_id, from_user = ?from_user, to_user = ?to_user))]
     pub async fn transfer_leadership(
         &self,
@@ -533,8 +549,7 @@ impl GroupService {
                 },
             ];
             let outbox: Vec<_> = events.iter().map(DomainEvent::outbox_record).collect();
-            // One transaction so the group is never left leaderless; demoted row first
-            // so the partial unique index on (group_id WHERE role=leader) accepts it.
+            // single txn (never leaderless); demoted row first for the leader partial unique index
             self.groups
                 .save_memberships(&[from_membership.clone(), to_membership.clone()], &outbox)
                 .await?;
@@ -543,7 +558,7 @@ impl GroupService {
         .await?;
         self.repair
             .ensure(
-                self.perms
+                self.access
                     .sync_group_role(from_user, group_id, Some(GroupRole::Member))
                     .await,
                 RepairJob::SyncMembership {
@@ -554,7 +569,7 @@ impl GroupService {
             .await;
         self.repair
             .ensure(
-                self.perms
+                self.access
                     .sync_group_role(to_user, group_id, Some(GroupRole::Leader))
                     .await,
                 RepairJob::SyncMembership {
@@ -600,7 +615,7 @@ impl GroupService {
     /// Looks up a group by id, returning `None` if it does not exist.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all, fields(id = ?id))]
     pub async fn find(&self, id: GroupId) -> Result<Option<Group>> {
         Ok(self.groups.find_group(id).await?)
@@ -609,7 +624,7 @@ impl GroupService {
     /// Groups for a batch of ids; missing ids are simply absent.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all, fields(count = ids.len()))]
     pub async fn find_by_ids(&self, ids: &[GroupId]) -> Result<Vec<Group>> {
         Ok(self.groups.find_by_ids(ids).await?)
@@ -618,8 +633,7 @@ impl GroupService {
     /// Org-wide group directory; any active user may read it.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not active, or a repository error if
-    /// the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not active, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn list_all(&self, actor: UserId) -> Result<Vec<Group>> {
         self.perms.require_active(actor).await?;
@@ -631,7 +645,7 @@ impl GroupService {
     ///
     /// # Errors
     /// Returns `Forbidden` if the actor is not HR, `NotFound` if the group does
-    /// not exist, a repository error if the datastore is unavailable.
+    /// not exist, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, group_id = ?group_id))]
     pub async fn update_metadata(
         &self,
@@ -682,7 +696,7 @@ impl GroupService {
     /// Active membership count for the group (for directory/detail headers).
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all, fields(group_id = ?group_id))]
     pub async fn active_member_count(&self, group_id: GroupId) -> Result<u32> {
         let memberships = self.groups.list_memberships_for_group(group_id).await?;
@@ -695,7 +709,7 @@ impl GroupService {
     /// it only enriches already-authorized responses).
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all)]
     pub async fn active_memberships_for_users(
         &self,
@@ -718,7 +732,7 @@ impl GroupService {
     /// keeps hitting the datastore, and a recreated id needs a restart to clear.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all)]
     pub async fn it_group_id(&self) -> Result<Option<GroupId>> {
         if let Some(id) = self.it_group.get() {
@@ -737,8 +751,7 @@ impl GroupService {
     ///
     /// # Errors
     /// Returns `Forbidden` if the actor is not active or is not a member, HR, or
-    /// Director, or a repository error if the datastore or authz backend is
-    /// unavailable.
+    /// Director, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, group_id = ?group_id))]
     pub async fn list_memberships(
         &self,
@@ -751,20 +764,5 @@ impl GroupService {
             return Err(Error::Forbidden);
         }
         Ok(self.groups.list_memberships_for_group(group_id).await?)
-    }
-
-    async fn active_leader_exists(&self, group_id: GroupId) -> Result<bool> {
-        let memberships = self.groups.list_memberships_for_group(group_id).await?;
-        Ok(memberships
-            .iter()
-            .any(|m| m.is_active() && m.role == GroupRole::Leader))
-    }
-
-    async fn count_active_leaders(&self, group_id: GroupId) -> Result<usize> {
-        let memberships = self.groups.list_memberships_for_group(group_id).await?;
-        Ok(memberships
-            .iter()
-            .filter(|m| m.is_active() && m.role == GroupRole::Leader)
-            .count())
     }
 }

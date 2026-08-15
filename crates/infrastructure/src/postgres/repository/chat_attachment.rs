@@ -12,6 +12,8 @@ use domain::{
 
 use crate::postgres::mappers;
 
+/// [`ChatAttachmentRepository`] over `chat.attachments`. Chat bodies live in
+/// Scylla; only the attachment metadata is relational.
 pub struct PgChatAttachmentRepo {
     pool: PgPool,
 }

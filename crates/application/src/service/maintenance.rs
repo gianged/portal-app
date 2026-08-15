@@ -56,7 +56,7 @@ impl MaintenanceService {
     /// returning the number pruned. Unread notifications are never touched.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all)]
     pub async fn prune_read_notifications(
         &self,
@@ -72,7 +72,7 @@ impl MaintenanceService {
     /// [`DomainEvent::TicketAutoClosed`] per ticket and returns the number closed.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all)]
     pub async fn auto_close_resolved_tickets(
         &self,
@@ -87,8 +87,7 @@ impl MaintenanceService {
             let batch_len = batch.len();
             let mut progressed = false;
             for mut ticket in batch {
-                // A concurrent reopen/close between list and here makes the
-                // transition invalid; skip that ticket, don't abort the sweep.
+                // concurrent reopen/close between list and here: skip the ticket, not the sweep
                 if let Err(e) = ticket.close(now) {
                     tracing::debug!(ticket = %ticket.id.0, error = %e, "auto-close skipped");
                     continue;
@@ -114,8 +113,7 @@ impl MaintenanceService {
                 progressed = true;
                 closed += 1;
             }
-            // No progress means the same batch would be re-listed; stop instead
-            // of spinning and let the next sweep retry.
+            // no progress means the same batch re-lists; stop spinning, next sweep retries
             if batch_len < BATCH as usize || !progressed {
                 break;
             }
@@ -128,8 +126,8 @@ impl MaintenanceService {
     /// has not committed yet). Returns the count removed.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable, or a `Storage`
-    /// error if listing or deleting stored objects fails.
+    /// Returns a repository error, or a `Storage` error if listing or deleting
+    /// stored objects fails.
     #[tracing::instrument(skip_all)]
     pub async fn sweep_orphan_uploads(&self, grace: Duration, now: OffsetDateTime) -> Result<u64> {
         let mut referenced: HashSet<String> = HashSet::new();

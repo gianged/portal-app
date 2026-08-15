@@ -28,18 +28,22 @@ use crate::{
     resolve,
 };
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/announcements", routing::post(post_announcement).get(list))
-        .route(
-            "/announcements/{channel_id}/{announcement_id}",
-            routing::patch(edit).delete(remove),
-        )
-}
-
 #[derive(Deserialize)]
 struct ListQuery {
     channel: Uuid,
+}
+
+async fn to_dto(
+    state: &AppState,
+    announcement: &Announcement,
+) -> Result<AnnouncementDto, AppError> {
+    let sender =
+        resolve::user_summary(&state.user, &state.group, announcement.sender_user_id).await?;
+    Ok(dto::announcement_dto(
+        announcement,
+        sender,
+        OffsetDateTime::now_utc(),
+    ))
 }
 
 async fn post_announcement(
@@ -107,15 +111,11 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn to_dto(
-    state: &AppState,
-    announcement: &Announcement,
-) -> Result<AnnouncementDto, AppError> {
-    let sender =
-        resolve::user_summary(&state.user, &state.group, announcement.sender_user_id).await?;
-    Ok(dto::announcement_dto(
-        announcement,
-        sender,
-        OffsetDateTime::now_utc(),
-    ))
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/announcements", routing::post(post_announcement).get(list))
+        .route(
+            "/announcements/{channel_id}/{announcement_id}",
+            routing::patch(edit).delete(remove),
+        )
 }

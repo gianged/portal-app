@@ -21,6 +21,7 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, space, typography};
 use crate::util::format;
 use crate::util::load;
+use crate::util::mutate::{Invalidate, mutate};
 
 const PAGE: u32 = 50;
 
@@ -79,145 +80,6 @@ async fn remove(target: CommentTarget, id: CommentId) -> Result<(), FrontendErro
 }
 
 // --- thread component ---
-
-/// Newest-first comment timeline with a composer, backwards pagination, and grace-window edit/delete on the viewer's own comments.
-#[component]
-pub fn CommentThread(#[prop(into)] target: Signal<Option<CommentTarget>>) -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let comments = RwSignal::new(Vec::<CommentDto>::new());
-    let oldest = RwSignal::new(None::<CommentId>);
-    let loading_older = RwSignal::new(false);
-    let draft = RwSignal::new(String::new());
-    let submitting = RwSignal::new(false);
-    let reload = RwSignal::new(0u32);
-
-    // Shared edit-dialog state, populated from the viewer's own rows.
-    let edit_open = RwSignal::new(false);
-    let edit_id = RwSignal::new(None::<CommentId>);
-    let edit_body = RwSignal::new(String::new());
-
-    Effect::new(move |_| {
-        let _ = reload.get();
-        let Some(t) = target.get() else { return };
-        task::spawn_local(async move {
-            match list(t, None, PAGE).await {
-                Ok(mut page) => {
-                    page.reverse();
-                    oldest.set(page.first().map(|c| c.id));
-                    comments.set(page);
-                }
-                Err(e) => toast.error_from(&e),
-            }
-        });
-    });
-
-    let load_older = Callback::new(move |()| {
-        let Some(t) = target.get_untracked() else {
-            return;
-        };
-        let Some(before) = oldest.get_untracked() else {
-            return;
-        };
-        loading_older.set(true);
-        task::spawn_local(async move {
-            if let Ok(mut older) = list(t, Some(before), PAGE).await {
-                older.reverse();
-                if let Some(first) = older.first() {
-                    oldest.set(Some(first.id));
-                }
-                if !older.is_empty() {
-                    comments.update(move |v| {
-                        let mut combined = older;
-                        combined.append(v);
-                        *v = combined;
-                    });
-                }
-            }
-            loading_older.set(false);
-        });
-    });
-
-    let submit = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
-        let Some(t) = target.get_untracked() else {
-            return;
-        };
-        let body = draft.get_untracked();
-        if let Err(e) = comment::validate_comment_body(&body) {
-            toast.error(e.to_string());
-            return;
-        }
-        submitting.set(true);
-        task::spawn_local(async move {
-            match add(t, &CreateCommentRequest { body }).await {
-                Ok(_) => {
-                    draft.set(String::new());
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            submitting.set(false);
-        });
-    });
-
-    let begin_edit = move |cid: CommentId, body: String| {
-        edit_id.set(Some(cid));
-        edit_body.set(body);
-        edit_open.set(true);
-    };
-    let do_delete = move |cid: CommentId| {
-        let Some(t) = target.get_untracked() else {
-            return;
-        };
-        task::spawn_local(async move {
-            match remove(t, cid).await {
-                Ok(()) => reload.update(|n| *n += 1),
-                Err(e) => toast.error_from(&e),
-            }
-        });
-    };
-
-    let saved = Callback::new(move |()| reload.update(|n| *n += 1));
-
-    view! {
-        <Card>
-            <Stack gap=Gap::Md>
-                {ui::section_heading("Comments")}
-                <Show when=move || oldest.get().is_some() && !comments.get().is_empty() fallback=|| ()>
-                    <LoadMore on_click=load_older loading=loading_older.into() label="Load older" />
-                </Show>
-                {move || {
-                    let list = comments.get();
-                    if list.is_empty() {
-                        load::note("No comments yet — start the discussion.")
-                    } else {
-                        let rows = list
-                            .iter()
-                            .map(|c| comment_row(c, begin_edit, do_delete))
-                            .collect_view();
-                        view! { <Stack gap=Gap::Xs>{rows}</Stack> }.into_any()
-                    }
-                }}
-                <Stack gap=Gap::Sm>
-                    <Textarea
-                        value=draft
-                        on_input=Callback::new(move |v| draft.set(v))
-                        rows=3
-                        placeholder="Write a comment…"
-                    />
-                    <Cluster gap=Gap::Sm justify="flex-end".to_string()>
-                        <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=submit disabled=submitting>
-                            {move || if submitting.get() { "Posting…" } else { "Comment" }}
-                        </Button>
-                    </Cluster>
-                </Stack>
-            </Stack>
-        </Card>
-        <CommentEditDialog open=edit_open target=target comment=edit_id body=edit_body on_saved=saved />
-    }
-}
 
 fn comment_row(
     c: &CommentDto,
@@ -313,9 +175,6 @@ fn CommentEditDialog(
     let cancel = Callback::new(move |_| open.set(false));
 
     let submit = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
         let (Some(t), Some(cid)) = (target.get_untracked(), comment.get_untracked()) else {
             return;
         };
@@ -324,17 +183,11 @@ fn CommentEditDialog(
             toast.error(e.to_string());
             return;
         }
-        submitting.set(true);
         let req = UpdateCommentRequest { body: b };
-        task::spawn_local(async move {
-            match edit(t, cid, &req).await {
-                Ok(_) => {
-                    open.set(false);
-                    on_saved.run(());
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            submitting.set(false);
+        let fut = async move { edit(t, cid, &req).await };
+        mutate(submitting, toast, fut, move |_| {
+            open.set(false);
+            on_saved.run(());
         });
     });
 
@@ -351,5 +204,136 @@ fn CommentEditDialog(
                 </Button>
             </DialogFooter>
         </Dialog>
+    }
+}
+
+/// Newest-first comment timeline with a composer, backwards pagination, and grace-window edit/delete on the viewer's own comments.
+#[component]
+pub fn CommentThread(#[prop(into)] target: Signal<Option<CommentTarget>>) -> impl IntoView {
+    let toast = use_context::<ToastState>().expect("ToastState context");
+    let comments = RwSignal::new(Vec::<CommentDto>::new());
+    let oldest = RwSignal::new(None::<CommentId>);
+    let loading_older = RwSignal::new(false);
+    let draft = RwSignal::new(String::new());
+    let submitting = RwSignal::new(false);
+    let reload = Invalidate::new();
+
+    // Shared edit-dialog state, populated from the viewer's own rows.
+    let edit_open = RwSignal::new(false);
+    let edit_id = RwSignal::new(None::<CommentId>);
+    let edit_body = RwSignal::new(String::new());
+
+    Effect::new(move |_| {
+        let _ = reload.get();
+        let Some(t) = target.get() else { return };
+        task::spawn_local(async move {
+            match list(t, None, PAGE).await {
+                Ok(mut page) => {
+                    page.reverse();
+                    oldest.set(page.first().map(|c| c.id));
+                    comments.set(page);
+                }
+                Err(e) => toast.error_from(&e),
+            }
+        });
+    });
+
+    let load_older = Callback::new(move |()| {
+        let Some(t) = target.get_untracked() else {
+            return;
+        };
+        let Some(before) = oldest.get_untracked() else {
+            return;
+        };
+        loading_older.set(true);
+        task::spawn_local(async move {
+            if let Ok(mut older) = list(t, Some(before), PAGE).await {
+                older.reverse();
+                if let Some(first) = older.first() {
+                    oldest.set(Some(first.id));
+                }
+                if !older.is_empty() {
+                    comments.update(move |v| {
+                        let mut combined = older;
+                        combined.append(v);
+                        *v = combined;
+                    });
+                }
+            }
+            loading_older.set(false);
+        });
+    });
+
+    let submit = Callback::new(move |_| {
+        let Some(t) = target.get_untracked() else {
+            return;
+        };
+        let body = draft.get_untracked();
+        if let Err(e) = comment::validate_comment_body(&body) {
+            toast.error(e.to_string());
+            return;
+        }
+        let req = CreateCommentRequest { body };
+        let fut = async move { add(t, &req).await };
+        mutate(submitting, toast, fut, move |_| {
+            draft.set(String::new());
+            reload.bump();
+        });
+    });
+
+    let begin_edit = move |cid: CommentId, body: String| {
+        edit_id.set(Some(cid));
+        edit_body.set(body);
+        edit_open.set(true);
+    };
+    let do_delete = move |cid: CommentId| {
+        let Some(t) = target.get_untracked() else {
+            return;
+        };
+        task::spawn_local(async move {
+            match remove(t, cid).await {
+                Ok(()) => reload.bump(),
+                Err(e) => toast.error_from(&e),
+            }
+        });
+    };
+
+    let saved = Callback::new(move |()| reload.bump());
+
+    view! {
+        <Card>
+            <Stack gap=Gap::Md>
+                {ui::section_heading("Comments")}
+                <Show when=move || oldest.get().is_some() && !comments.get().is_empty() fallback=|| ()>
+                    <LoadMore on_click=load_older loading=loading_older.into() label="Load older" />
+                </Show>
+                {move || {
+                    let list = comments.get();
+                    if list.is_empty() {
+                        load::note("No comments yet — start the discussion.")
+                    } else {
+                        let rows = list
+                            .iter()
+                            .map(|c| comment_row(c, begin_edit, do_delete))
+                            .collect_view();
+                        view! { <Stack gap=Gap::Xs>{rows}</Stack> }.into_any()
+                    }
+                }}
+                <Stack gap=Gap::Sm>
+                    <Textarea
+                        value=draft
+                        on_input=Callback::new(move |v| draft.set(v))
+                        rows=3
+                        placeholder="Write a comment…"
+                    />
+                    <Cluster gap=Gap::Sm justify="flex-end".to_string()>
+                        <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=submit disabled=submitting>
+                            {move || if submitting.get() { "Posting…" } else { "Comment" }}
+                        </Button>
+                    </Cluster>
+                </Stack>
+            </Stack>
+        </Card>
+        <CommentEditDialog open=edit_open target=target comment=edit_id body=edit_body on_saved=saved />
     }
 }

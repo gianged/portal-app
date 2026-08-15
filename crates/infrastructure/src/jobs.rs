@@ -7,7 +7,10 @@ use redis032::{Client, aio::ConnectionManagerConfig};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::time;
 
-use domain::{error::JobError, ports::job_queue::JobQueue};
+use domain::{
+    error::JobError,
+    ports::job_queue::{JobQueue, Queue},
+};
 
 use crate::telemetry;
 
@@ -18,6 +21,10 @@ pub trait Envelope: Serialize + DeserializeOwned + Clone + Send + Sync + Unpin +
     /// Redis queue namespace. Frozen to the historical type-name-derived
     /// strings so queues persisted by earlier deploys keep draining.
     const NAMESPACE: &'static str;
+
+    /// Logical queue this envelope belongs to. [`ApalisQueue`] rejects a
+    /// mismatched route rather than pushing to the wrong storage.
+    const QUEUE: Queue;
 
     fn new(payload: Vec<u8>, traceparent: Option<String>) -> Self;
 }
@@ -35,6 +42,7 @@ pub struct NotificationEnvelope {
 
 impl Envelope for NotificationEnvelope {
     const NAMESPACE: &'static str = "infrastructure::jobs::NotificationEnvelope";
+    const QUEUE: Queue = Queue::Notifications;
 
     fn new(payload: Vec<u8>, traceparent: Option<String>) -> Self {
         Self {
@@ -56,6 +64,7 @@ pub struct RepairEnvelope {
 
 impl Envelope for RepairEnvelope {
     const NAMESPACE: &'static str = "infrastructure::jobs::RepairEnvelope";
+    const QUEUE: Queue = Queue::Repair;
 
     fn new(payload: Vec<u8>, traceparent: Option<String>) -> Self {
         Self {
@@ -70,13 +79,13 @@ impl Envelope for RepairEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmailEnvelope {
     pub message: Vec<u8>,
-    /// W3C `traceparent` of the enqueuing request; see [`NotificationEnvelope`].
     #[serde(default)]
     pub traceparent: Option<String>,
 }
 
 impl Envelope for EmailEnvelope {
     const NAMESPACE: &'static str = "infrastructure::jobs::EmailEnvelope";
+    const QUEUE: Queue = Queue::Emails;
 
     fn new(payload: Vec<u8>, traceparent: Option<String>) -> Self {
         Self {
@@ -84,18 +93,6 @@ impl Envelope for EmailEnvelope {
             traceparent,
         }
     }
-}
-
-/// Builds the Redis-backed job storage for `E`. Producer and consumer share the
-/// per-queue wrappers below so they agree on wire type and namespace. `buffer`
-/// bounds how many jobs one consumer fetches and runs concurrently (producers
-/// only push, so it is inert on their side).
-async fn storage<E: Envelope>(redis_url: &str, buffer: usize) -> Result<RedisStorage<E>, JobError> {
-    let conn = connect_apalis(redis_url).await?;
-    let config = Config::default()
-        .set_namespace(E::NAMESPACE)
-        .set_buffer_size(buffer);
-    Ok(RedisStorage::new_with_config(conn, config))
 }
 
 /// Builds the apalis connection with the same 2s connect/response timeouts as
@@ -109,6 +106,18 @@ async fn connect_apalis(redis_url: &str) -> Result<ConnectionManager, JobError> 
     ConnectionManager::new_with_config(client, config)
         .await
         .map_err(|e| JobError::Backend(e.to_string()))
+}
+
+/// Builds the Redis-backed job storage for `E`. Producer and consumer share the
+/// per-queue wrappers below so they agree on wire type and namespace. `buffer`
+/// bounds how many jobs one consumer fetches and runs concurrently (producers
+/// only push, so it is inert on their side).
+async fn storage<E: Envelope>(redis_url: &str, buffer: usize) -> Result<RedisStorage<E>, JobError> {
+    let conn = connect_apalis(redis_url).await?;
+    let config = Config::default()
+        .set_namespace(E::NAMESPACE)
+        .set_buffer_size(buffer);
+    Ok(RedisStorage::new_with_config(conn, config))
 }
 
 /// Builds the Redis-backed notification job storage. The widest buffer: fanout
@@ -145,16 +154,26 @@ impl<E: Envelope> ApalisQueue<E> {
     }
 }
 
+fn is_connection_error(e: &apalis_redis::RedisError) -> bool {
+    e.is_io_error() || e.is_connection_dropped() || e.is_connection_refusal() || e.is_timeout()
+}
+
 #[async_trait]
 impl<E: Envelope> JobQueue for ApalisQueue<E> {
-    /// `queue` is ignored; the adapter is bound to one storage at construction.
-    async fn enqueue(&self, _queue: &str, payload: &[u8]) -> Result<(), JobError> {
+    /// Bound to one storage at construction, so a route to any other queue is
+    /// an error rather than a silent push into the wrong one.
+    async fn enqueue(&self, queue: Queue, payload: &[u8]) -> Result<(), JobError> {
+        if queue != E::QUEUE {
+            return Err(JobError::Backend(format!(
+                "queue mismatch: {queue} routed to the {} storage",
+                E::QUEUE
+            )));
+        }
         let envelope = E::new(payload.to_vec(), telemetry::current_traceparent());
         let mut storage = self.storage.clone();
         match storage.push(envelope.clone()).await {
             Ok(_) => Ok(()),
-            // One retry absorbs the lazy-reconnect first-command failure after a
-            // Redis blip, so it never reaches the caller.
+            // one retry absorbs the lazy-reconnect first-command failure after a Redis blip
             Err(e) if is_connection_error(&e) => {
                 time::sleep(Duration::from_millis(50)).await;
                 storage
@@ -166,10 +185,6 @@ impl<E: Envelope> JobQueue for ApalisQueue<E> {
             Err(e) => Err(JobError::Backend(e.to_string())),
         }
     }
-}
-
-fn is_connection_error(e: &apalis_redis::RedisError) -> bool {
-    e.is_io_error() || e.is_connection_dropped() || e.is_connection_refusal() || e.is_timeout()
 }
 
 pub type ApalisNotificationQueue = ApalisQueue<NotificationEnvelope>;

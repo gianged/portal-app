@@ -2,7 +2,7 @@
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
-use leptos::{ev::MouseEvent, prelude::*, task};
+use leptos::{ev::MouseEvent, prelude::*};
 
 use shared::dto::ids::{TicketId, UserId};
 use shared::dto::ticket::{
@@ -27,6 +27,7 @@ use crate::primitives::stack::{Gap, Stack};
 use crate::state::toast::ToastState;
 use crate::util::format;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::mutate_versioned;
 
 #[derive(Clone, Copy)]
 enum TicketAction {
@@ -47,164 +48,6 @@ fn action_future(
         TicketAction::Reject => api::reject(id).boxed_local(),
         TicketAction::Close => api::close(id).boxed_local(),
         TicketAction::Reopen => api::reopen(id).boxed_local(),
-    }
-}
-
-#[component]
-pub fn TicketDetail(#[prop(into)] id: Signal<Option<TicketId>>) -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let detail: Loadable<TicketDto> = Loadable::new();
-    let reload = RwSignal::new(0u32);
-    let triage_open = RwSignal::new(false);
-    let assign_open = RwSignal::new(false);
-    let assign_target = RwSignal::new(None::<UserId>);
-    let triage_priority = RwSignal::new(TicketPriority::Normal);
-    let busy = RwSignal::new(false);
-    let triage_busy = RwSignal::new(false);
-    let assign_busy = RwSignal::new(false);
-
-    Effect::new(move |_| {
-        let _ = reload.get();
-        if let Some(tid) = id.get() {
-            load::load(detail, api::get(tid));
-        }
-    });
-
-    // Run a lifecycle action: resolve the future, toast, re-fetch. One at a time.
-    let run = move |action: TicketAction| {
-        let Some(tid) = id.get_untracked() else {
-            return;
-        };
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        task::spawn_local(async move {
-            match action_future(action, tid).await {
-                Ok(_) => {
-                    toast.success("Ticket updated");
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        reload.update(|n| *n += 1);
-                    }
-                }
-            }
-            busy.set(false);
-        });
-    };
-
-    let confirm_triage = Callback::new(move |()| {
-        if triage_busy.get_untracked() {
-            return;
-        }
-        let Some(tid) = id.get_untracked() else {
-            return;
-        };
-        triage_busy.set(true);
-        let req = TriageTicketRequest {
-            priority: triage_priority.get_untracked(),
-        };
-        task::spawn_local(async move {
-            match api::triage(tid, &req).await {
-                Ok(_) => {
-                    toast.success("Ticket triaged");
-                    triage_open.set(false);
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        triage_open.set(false);
-                        reload.update(|n| *n += 1);
-                    }
-                }
-            }
-            triage_busy.set(false);
-        });
-    });
-
-    let confirm_assign = Callback::new(move |()| {
-        if assign_busy.get_untracked() {
-            return;
-        }
-        let Some(uid) = assign_target.get_untracked() else {
-            toast.error("Pick someone to assign.");
-            return;
-        };
-        let Some(tid) = id.get_untracked() else {
-            return;
-        };
-        assign_busy.set(true);
-        task::spawn_local(async move {
-            let req = AssignTicketRequest {
-                assignee_user_id: uid,
-            };
-            match api::assign(tid, &req).await {
-                Ok(_) => {
-                    toast.success("Ticket assigned");
-                    assign_open.set(false);
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => {
-                    if toast.error_or_conflict(&e) {
-                        assign_open.set(false);
-                        reload.update(|n| *n += 1);
-                    }
-                }
-            }
-            assign_busy.set(false);
-        });
-    });
-
-    let open_triage = Callback::new(move |_| triage_open.set(true));
-    let open_assign = Callback::new(move |_| assign_open.set(true));
-
-    view! {
-        <Stack gap=Gap::Lg>
-            {ui::back_link("/tickets", "Back to tickets")}
-            {move || match detail.get() {
-                None => load::note("Loading ticket…"),
-                Some(Err(e)) => load::load_error(&e),
-                Some(Ok(t)) => {
-                    let status = t.status;
-                    let priority = t.priority;
-                    let title_v = ui::page_title(&t.title);
-                    let meta_v = meta_line(&t);
-                    let desc_v = ui::desc_block(&t.description);
-                    let actions_v = lifecycle_bar(status, run, open_triage, open_assign, busy.into());
-                    view! {
-                        <Stack gap=Gap::Lg>
-                            <Card>
-                                <Stack gap=Gap::Md>
-                                    <Cluster gap=Gap::Sm justify="space-between".to_string()>
-                                        {title_v}
-                                        <Cluster gap=Gap::Xs>
-                                            <Badge variant=format::ticket_status_variant(status)>{status.label()}</Badge>
-                                            {match priority {
-                                                Some(p) => view! { <Badge variant=format::ticket_priority_variant(p)>{p.label()}</Badge> }.into_any(),
-                                                None => ().into_any(),
-                                            }}
-                                        </Cluster>
-                                    </Cluster>
-                                    {meta_v}
-                                    {desc_v}
-                                </Stack>
-                            </Card>
-                            {actions_v}
-                        </Stack>
-                    }.into_any()
-                }
-            }}
-            <CommentThread target=Signal::derive(move || id.get().map(CommentTarget::Ticket)) />
-            <AuditTrailPanel
-                id=Signal::derive(move || id.get().map(|t| t.0))
-                kind=TrailKind::Ticket
-                refresh=reload
-            />
-            <TriageDialog open=triage_open priority=triage_priority on_confirm=confirm_triage busy=triage_busy />
-            <AssignDialog open=assign_open target=assign_target on_confirm=confirm_assign busy=assign_busy />
-        </Stack>
     }
 }
 
@@ -342,4 +185,144 @@ fn meta_line(t: &TicketDto) -> AnyView {
     ui::subtle(&format!(
         "{category} · raised by {requester} · {created} · Assignee: {assignee}"
     ))
+}
+
+#[component]
+pub fn TicketDetail(#[prop(into)] id: Signal<Option<TicketId>>) -> impl IntoView {
+    let toast = use_context::<ToastState>().expect("ToastState context");
+    let detail: Loadable<TicketDto> = Loadable::new();
+    let reload = RwSignal::new(0u32);
+    let triage_open = RwSignal::new(false);
+    let assign_open = RwSignal::new(false);
+    let assign_target = RwSignal::new(None::<UserId>);
+    let triage_priority = RwSignal::new(TicketPriority::Normal);
+    let busy = RwSignal::new(false);
+    let triage_busy = RwSignal::new(false);
+    let assign_busy = RwSignal::new(false);
+
+    Effect::new(move |_| {
+        let _ = reload.get();
+        if let Some(tid) = id.get() {
+            load::load(detail, api::get(tid));
+        }
+    });
+
+    let run = move |action: TicketAction| {
+        let Some(tid) = id.get_untracked() else {
+            return;
+        };
+        mutate_versioned(
+            busy,
+            toast,
+            action_future(action, tid),
+            move |_| {
+                toast.success("Ticket updated");
+                reload.update(|n| *n += 1);
+            },
+            move || reload.update(|n| *n += 1),
+        );
+    };
+
+    let confirm_triage = Callback::new(move |()| {
+        let Some(tid) = id.get_untracked() else {
+            return;
+        };
+        let req = TriageTicketRequest {
+            priority: triage_priority.get_untracked(),
+        };
+        mutate_versioned(
+            triage_busy,
+            toast,
+            async move { api::triage(tid, &req).await },
+            move |_| {
+                toast.success("Ticket triaged");
+                triage_open.set(false);
+                reload.update(|n| *n += 1);
+            },
+            move || {
+                triage_open.set(false);
+                reload.update(|n| *n += 1);
+            },
+        );
+    });
+
+    let confirm_assign = Callback::new(move |()| {
+        if assign_busy.get_untracked() {
+            return;
+        }
+        let Some(uid) = assign_target.get_untracked() else {
+            toast.error("Pick someone to assign.");
+            return;
+        };
+        let Some(tid) = id.get_untracked() else {
+            return;
+        };
+        let req = AssignTicketRequest {
+            assignee_user_id: uid,
+        };
+        mutate_versioned(
+            assign_busy,
+            toast,
+            async move { api::assign(tid, &req).await },
+            move |_| {
+                toast.success("Ticket assigned");
+                assign_open.set(false);
+                reload.update(|n| *n += 1);
+            },
+            move || {
+                assign_open.set(false);
+                reload.update(|n| *n += 1);
+            },
+        );
+    });
+
+    let open_triage = Callback::new(move |_| triage_open.set(true));
+    let open_assign = Callback::new(move |_| assign_open.set(true));
+
+    view! {
+        <Stack gap=Gap::Lg>
+            {ui::back_link("/tickets", "Back to tickets")}
+            {move || match detail.get() {
+                None => load::note("Loading ticket…"),
+                Some(Err(e)) => load::load_error(&e),
+                Some(Ok(t)) => {
+                    let status = t.status;
+                    let priority = t.priority;
+                    let title_v = ui::page_title(&t.title);
+                    let meta_v = meta_line(&t);
+                    let desc_v = ui::desc_block(&t.description);
+                    let actions_v = lifecycle_bar(status, run, open_triage, open_assign, busy.into());
+                    view! {
+                        <Stack gap=Gap::Lg>
+                            <Card>
+                                <Stack gap=Gap::Md>
+                                    <Cluster gap=Gap::Sm justify="space-between".to_string()>
+                                        {title_v}
+                                        <Cluster gap=Gap::Xs>
+                                            <Badge variant=format::ticket_status_variant(status)>{status.label()}</Badge>
+                                            {match priority {
+                                                Some(p) => view! { <Badge variant=format::ticket_priority_variant(p)>{p.label()}</Badge> }.into_any(),
+                                                None => ().into_any(),
+                                            }}
+                                        </Cluster>
+                                    </Cluster>
+                                    {meta_v}
+                                    {desc_v}
+                                </Stack>
+                            </Card>
+                            {actions_v}
+                        </Stack>
+                    }.into_any()
+                }
+            }}
+            <CommentThread target=Signal::derive(move || id.get().map(CommentTarget::Ticket)) />
+            <AuditTrailPanel
+                id=Signal::derive(move || id.get().map(|t| t.0))
+                kind=TrailKind::Ticket
+                refresh=reload
+            />
+            <TriageDialog open=triage_open priority=triage_priority on_confirm=confirm_triage busy=triage_busy />
+            <AssignDialog open=assign_open target=assign_target on_confirm=confirm_assign busy=assign_busy />
+        </Stack>
+    }
 }

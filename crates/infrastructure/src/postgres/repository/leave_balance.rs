@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 use crate::postgres::{enums::SqlLeaveTxnKind, mappers};
 
+/// [`LeaveBalanceRepository`] over `attendance.leave_grants` and the
+/// append-only `leave_transactions` ledger.
 pub struct PgLeaveBalanceRepo {
     pool: PgPool,
 }

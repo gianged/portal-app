@@ -9,6 +9,7 @@ use domain::{
 
 use crate::postgres::{enums::SqlBalanceExpiryPolicy, mappers};
 
+/// [`PolicyRepository`] over the single-row `attendance.policy` table.
 pub struct PgPolicyRepo {
     pool: PgPool,
 }

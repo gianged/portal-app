@@ -27,19 +27,6 @@ use crate::{
     resolve,
 };
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/dayoff", routing::post(create).get(list_mine))
-        .route("/dayoff/queue/leader", routing::get(leader_queue))
-        .route("/dayoff/queue/hr", routing::get(hr_queue))
-        .route("/dayoff/{id}/cancel", routing::post(cancel))
-        .route(
-            "/dayoff/{id}/leader-decision",
-            routing::post(leader_decision),
-        )
-        .route("/dayoff/{id}/hr-decision", routing::post(hr_decision))
-}
-
 #[derive(Deserialize)]
 struct RangeQuery {
     from: Date,
@@ -49,6 +36,40 @@ struct RangeQuery {
 #[derive(Deserialize)]
 struct GroupQuery {
     group: Uuid,
+}
+
+/// Resolves one request's requester + decider summaries.
+async fn single(state: &AppState, day_off: &DayOff) -> Result<DayOffDto, AppError> {
+    let requester =
+        resolve::user_summary(&state.user, &state.group, day_off.requester_user_id).await?;
+    let leader =
+        resolve::opt_user_summary(&state.user, &state.group, day_off.leader_user_id).await?;
+    let hr = resolve::opt_user_summary(&state.user, &state.group, day_off.hr_user_id).await?;
+    Ok(dto::day_off_dto(day_off, requester, leader, hr))
+}
+
+/// Resolves a batch of requests, deduplicating user lookups.
+async fn many(state: &AppState, list: Vec<DayOff>) -> Result<Vec<DayOffDto>, AppError> {
+    let mut ids: Vec<UserId> = Vec::with_capacity(list.len() * 3);
+    for d in &list {
+        ids.push(d.requester_user_id);
+        if let Some(l) = d.leader_user_id {
+            ids.push(l);
+        }
+        if let Some(h) = d.hr_user_id {
+            ids.push(h);
+        }
+    }
+    let users = resolve::user_map(&state.user, &state.group, ids).await?;
+    Ok(list
+        .iter()
+        .map(|d| {
+            let requester = resolve::summary_from(&users, d.requester_user_id);
+            let leader = d.leader_user_id.map(|id| resolve::summary_from(&users, id));
+            let hr = d.hr_user_id.map(|id| resolve::summary_from(&users, id));
+            dto::day_off_dto(d, requester, leader, hr)
+        })
+        .collect())
 }
 
 async fn create(
@@ -127,36 +148,15 @@ async fn hr_decision(
     Ok(Json(single(&state, &day_off).await?))
 }
 
-/// Resolves one request's requester + decider summaries.
-async fn single(state: &AppState, day_off: &DayOff) -> Result<DayOffDto, AppError> {
-    let requester =
-        resolve::user_summary(&state.user, &state.group, day_off.requester_user_id).await?;
-    let leader =
-        resolve::opt_user_summary(&state.user, &state.group, day_off.leader_user_id).await?;
-    let hr = resolve::opt_user_summary(&state.user, &state.group, day_off.hr_user_id).await?;
-    Ok(dto::day_off_dto(day_off, requester, leader, hr))
-}
-
-/// Resolves a batch of requests, deduplicating user lookups.
-async fn many(state: &AppState, list: Vec<DayOff>) -> Result<Vec<DayOffDto>, AppError> {
-    let mut ids: Vec<UserId> = Vec::with_capacity(list.len() * 3);
-    for d in &list {
-        ids.push(d.requester_user_id);
-        if let Some(l) = d.leader_user_id {
-            ids.push(l);
-        }
-        if let Some(h) = d.hr_user_id {
-            ids.push(h);
-        }
-    }
-    let users = resolve::user_map(&state.user, &state.group, ids).await?;
-    Ok(list
-        .iter()
-        .map(|d| {
-            let requester = resolve::summary_from(&users, d.requester_user_id);
-            let leader = d.leader_user_id.map(|id| resolve::summary_from(&users, id));
-            let hr = d.hr_user_id.map(|id| resolve::summary_from(&users, id));
-            dto::day_off_dto(d, requester, leader, hr)
-        })
-        .collect())
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/dayoff", routing::post(create).get(list_mine))
+        .route("/dayoff/queue/leader", routing::get(leader_queue))
+        .route("/dayoff/queue/hr", routing::get(hr_queue))
+        .route("/dayoff/{id}/cancel", routing::post(cancel))
+        .route(
+            "/dayoff/{id}/leader-decision",
+            routing::post(leader_decision),
+        )
+        .route("/dayoff/{id}/hr-decision", routing::post(hr_decision))
 }

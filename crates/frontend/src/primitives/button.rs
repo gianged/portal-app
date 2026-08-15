@@ -105,6 +105,10 @@ fn variant_css(v: ButtonVariant) -> String {
     }
 }
 
+/// Themed button. `type_` defaults to `"button"`, so a button inside a `<form>`
+/// needs `type_="submit"` explicitly or it will not submit. `on_click` is
+/// optional precisely for that submit case. `disabled` takes a `Signal`, so pass
+/// the busy flag directly rather than a snapshot.
 #[component]
 pub fn Button(
     #[prop(optional)] variant: ButtonVariant,

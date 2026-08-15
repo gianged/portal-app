@@ -1,5 +1,12 @@
+//! One error enum per port. `TransitionError` and `RepositoryError` are the
+//! cross-cutting pair; the rest belong to the port named in their doc. Backend
+//! detail is flattened into a `Backend(String)` message at the adapter boundary
+//! so no backend type escapes `infrastructure`.
+
 use thiserror::Error;
 
+/// A lifecycle method refused: the transition is illegal from the current
+/// state, or a time window (reopen, edit grace) has lapsed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TransitionError {
     #[error("cannot transition from {current} to {target}")]
@@ -20,6 +27,8 @@ impl TransitionError {
     }
 }
 
+/// Any data-access port. `Conflict` is a constraint the database rejected;
+/// `Stale` is the optimistic-lock miss that tells the caller to reload and retry.
 #[derive(Debug, Error)]
 pub enum RepositoryError {
     #[error("entity not found")]
@@ -32,6 +41,8 @@ pub enum RepositoryError {
     Backend(String),
 }
 
+/// [`AuthzClient`](crate::ports::authz_client::AuthzClient). `Denied` on a
+/// rejected tuple write, distinct from a check that simply returned false.
 #[derive(Debug, Error)]
 pub enum AuthzError {
     #[error("access denied")]
@@ -40,6 +51,7 @@ pub enum AuthzError {
     Backend(String),
 }
 
+/// [`FileStorage`](crate::ports::file_storage::FileStorage).
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("object not found")]
@@ -50,18 +62,21 @@ pub enum StorageError {
     Backend(String),
 }
 
+/// [`EventPublisher`](crate::ports::event_publisher::EventPublisher).
 #[derive(Debug, Error)]
 pub enum EventError {
     #[error("backend error: {0}")]
     Backend(String),
 }
 
+/// [`JobQueue`](crate::ports::job_queue::JobQueue).
 #[derive(Debug, Error)]
 pub enum JobError {
     #[error("backend error: {0}")]
     Backend(String),
 }
 
+/// [`Mailer`](crate::ports::mailer::Mailer).
 #[derive(Debug, Error)]
 pub enum MailError {
     #[error("invalid message: {0}")]
@@ -70,6 +85,7 @@ pub enum MailError {
     Backend(String),
 }
 
+/// [`ReportRenderer`](crate::ports::report_renderer::ReportRenderer).
 #[derive(Debug, Error)]
 pub enum RenderError {
     #[error("layout error: {0}")]
@@ -78,6 +94,7 @@ pub enum RenderError {
     Backend(String),
 }
 
+/// [`HealthCheck`](crate::ports::health::HealthCheck).
 #[derive(Debug, Error)]
 pub enum HealthError {
     #[error("backend timed out")]
@@ -86,24 +103,28 @@ pub enum HealthError {
     Backend(String),
 }
 
+/// [`Spool`](crate::ports::spool::Spool).
 #[derive(Debug, Error)]
 pub enum SpoolError {
     #[error("backend error: {0}")]
     Backend(String),
 }
 
+/// [`Presence`](crate::ports::presence::Presence).
 #[derive(Debug, Error)]
 pub enum PresenceError {
     #[error("backend error: {0}")]
     Backend(String),
 }
 
+/// [`RateLimit`](crate::ports::rate_limit::RateLimit).
 #[derive(Debug, Error)]
 pub enum RateLimitError {
     #[error("backend error: {0}")]
     Backend(String),
 }
 
+/// [`TokenRevocation`](crate::ports::token_revocation::TokenRevocation).
 #[derive(Debug, Error)]
 pub enum TokenRevocationError {
     #[error("backend error: {0}")]

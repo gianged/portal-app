@@ -3,6 +3,10 @@ use time::OffsetDateTime;
 
 use crate::ids::{ChannelId, ChatAttachmentId, GroupId, MessageId, UserId};
 
+/// The three channel kinds, distinguished by who may read them: a group's own
+/// channel (`viewer` in the org graph), the single company-wide channel (every
+/// active user), and a direct pair (its two participants and nobody else, not
+/// even a Director).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Channel {
@@ -48,6 +52,8 @@ impl DirectChannel {
     }
 }
 
+/// [`Channel`]'s discriminant, for wire and storage where the payload is not
+/// carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelKind {

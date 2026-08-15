@@ -22,6 +22,8 @@ pub struct ServiceAccount {
     pub updated_at: OffsetDateTime,
 }
 
+/// Lifecycle of an external API key. `Active -> Revoked` is one-way; a revoked
+/// key never authenticates again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceAccountStatus {
@@ -30,6 +32,7 @@ pub enum ServiceAccountStatus {
 }
 
 impl ServiceAccountStatus {
+    /// Legal from `Active` only. Terminal: a revoked key is never reinstated.
     pub const fn try_revoke(self) -> Result<Self, TransitionError> {
         match self {
             Self::Active => Ok(Self::Revoked),

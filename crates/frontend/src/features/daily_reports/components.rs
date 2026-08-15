@@ -28,6 +28,7 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, space, typography};
 use crate::util::date;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::{Invalidate, mutate, mutate_reporting};
 
 // --- editor draft state ---
 
@@ -225,20 +226,16 @@ pub fn MyDay() -> impl IntoView {
             return;
         }
         let d = date.get_untracked();
-        saving.set(true);
-        task::spawn_local(async move {
-            match api::upsert(&d, &req).await {
-                Ok(dto) => {
-                    toast.success("Draft saved");
-                    editor.seed_from(&dto);
-                }
-                Err(e) => {
-                    toast.error_from(&e);
-                    err.set(Some(e.to_string()));
-                }
-            }
-            saving.set(false);
-        });
+        mutate_reporting(
+            saving,
+            toast,
+            err,
+            async move { api::upsert(&d, &req).await },
+            move |dto| {
+                toast.success("Draft saved");
+                editor.seed_from(&dto);
+            },
+        );
     });
 
     let submit = Callback::new(move |_| {
@@ -258,28 +255,22 @@ pub fn MyDay() -> impl IntoView {
             return;
         }
         let d = date.get_untracked();
-        saving.set(true);
-        task::spawn_local(async move {
+        mutate_reporting(
+            saving,
+            toast,
+            err,
             // Persist the latest edits, then submit the resulting report.
-            match api::upsert(&d, &req).await {
-                Ok(dto) => match api::submit(dto.id).await {
-                    Ok(s) => {
-                        toast.success("Submitted for review");
-                        editor.seed_from(&s);
-                    }
-                    Err(e) => {
-                        toast.error_from(&e);
-                        err.set(Some(e.to_string()));
-                        editor.seed_from(&dto);
-                    }
-                },
-                Err(e) => {
-                    toast.error_from(&e);
-                    err.set(Some(e.to_string()));
-                }
-            }
-            saving.set(false);
-        });
+            async move {
+                let dto = api::upsert(&d, &req).await?;
+                api::submit(dto.id)
+                    .await
+                    .inspect_err(|_| editor.seed_from(&dto))
+            },
+            move |s| {
+                toast.success("Submitted for review");
+                editor.seed_from(&s);
+            },
+        );
     });
 
     let head = theme::class(format!(
@@ -462,8 +453,7 @@ pub fn TeamReports() -> impl IntoView {
     let from = RwSignal::new(date::days_ago_iso(7.0));
     let to = RwSignal::new(date::today_iso());
     let reports: Loadable<Vec<DailyReportDto>> = Loadable::new();
-    // Bumped after a review to force a reload.
-    let tick = RwSignal::new(0u32);
+    let tick = Invalidate::new();
 
     Effect::new(move |_| {
         let _ = tick.get();
@@ -479,7 +469,7 @@ pub fn TeamReports() -> impl IntoView {
         });
     });
 
-    let on_reviewed = Callback::new(move |()| tick.update(|n| *n += 1));
+    let on_reviewed = Callback::new(move |()| tick.bump());
 
     let head = theme::class(format!(
         "display: flex; align-items: flex-end; gap: {g}; flex-wrap: wrap;",
@@ -539,28 +529,23 @@ fn ReviewCard(report: DailyReportDto, on_reviewed: Callback<()>) -> impl IntoVie
     let reviewable = report.status == DailyReportStatus::Submitted;
 
     let decide = move |approve: bool| {
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
         let req = ReviewDailyReportRequest {
             approve,
             note: note.get_untracked(),
         };
-        task::spawn_local(async move {
-            match api::review(id, &req).await {
-                Ok(_) => {
-                    toast.success(if approve {
-                        "Approved"
-                    } else {
-                        "Returned for edits"
-                    });
-                    on_reviewed.run(());
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            busy.set(false);
-        });
+        mutate(
+            busy,
+            toast,
+            async move { api::review(id, &req).await },
+            move |_| {
+                toast.success(if approve {
+                    "Approved"
+                } else {
+                    "Returned for edits"
+                });
+                on_reviewed.run(());
+            },
+        );
     };
 
     let meta = theme::class(format!(

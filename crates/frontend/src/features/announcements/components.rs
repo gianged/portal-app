@@ -29,122 +29,13 @@ use crate::state::toast::ToastState;
 use crate::theme::{self, color, typography};
 use crate::util::format;
 use crate::util::load::{self, Loadable};
+use crate::util::mutate::{Invalidate, mutate};
 
 /// Minutes left in the edit grace window, or `None` once it has closed.
 fn remaining_edit_minutes(created_at: OffsetDateTime) -> Option<i64> {
     let elapsed = (OffsetDateTime::now_utc() - created_at).whole_minutes();
     let left = EDIT_GRACE_MINUTES - elapsed;
     (left > 0).then_some(left)
-}
-
-#[component]
-pub fn AnnouncementsIndex() -> impl IntoView {
-    let toast = use_context::<ToastState>().expect("ToastState context");
-    let channels: Loadable<Vec<ChannelSummaryDto>> = Loadable::new();
-    load::load(channels, chat_api::channels());
-    let channel = RwSignal::new(None::<ChannelId>);
-    let items: Loadable<Vec<AnnouncementDto>> = Loadable::new();
-    let reload = RwSignal::new(0u32);
-    let post_open = RwSignal::new(false);
-
-    // Default to the General channel once the list loads.
-    Effect::new(move |_| {
-        if channel.get_untracked().is_some() {
-            return;
-        }
-        if let Some(Ok(list)) = channels.get()
-            && let Some(c) = list.iter().find(|c| c.kind == ChannelKind::General)
-        {
-            channel.set(Some(c.id));
-        }
-    });
-
-    Effect::new(move |_| {
-        let _ = reload.get();
-        if let Some(cid) = channel.get() {
-            load::load(items, api::list(cid));
-        }
-    });
-
-    let on_channel =
-        Callback::new(move |s: String| channel.set(Uuid::parse_str(&s).ok().map(ChannelId)));
-    let channel_value =
-        Signal::derive(move || channel.get().map(|c| c.0.to_string()).unwrap_or_default());
-    let open_post = Callback::new(move |_| post_open.set(true));
-    let posted = Callback::new(move |()| reload.update(|n| *n += 1));
-
-    // Shared edit-dialog target.
-    let edit_open = RwSignal::new(false);
-    let edit_channel = RwSignal::new(None::<ChannelId>);
-    let edit_msg = RwSignal::new(None::<MessageId>);
-    let edit_body = RwSignal::new(String::new());
-
-    let begin_edit = move |a: &AnnouncementDto| {
-        edit_channel.set(Some(a.channel_id));
-        edit_msg.set(Some(a.id));
-        edit_body.set(a.body.clone());
-        edit_open.set(true);
-    };
-    let do_delete = move |cid: ChannelId, mid: MessageId| {
-        task::spawn_local(async move {
-            match api::delete(cid, mid).await {
-                Ok(()) => {
-                    toast.success("Announcement deleted");
-                    reload.update(|n| *n += 1);
-                }
-                Err(e) => toast.error_from(&e),
-            }
-        });
-    };
-    let edited = Callback::new(move |()| reload.update(|n| *n += 1));
-    let select_wrap = theme::class("width: 220px;");
-
-    view! {
-        <Stack gap=Gap::Lg>
-            <Cluster gap=Gap::Sm justify="space-between".to_string()>
-                <div class=select_wrap>
-                    <Select value=channel_value on_change=on_channel>
-                        <option value="">"Select a channel…"</option>
-                        {move || channels.get().and_then(Result::ok).map(|l| {
-                            l.into_iter()
-                                .filter(|c| c.kind != ChannelKind::Direct)
-                                .map(|c| {
-                                    let id = c.id.0.to_string();
-                                    view! { <option value=id>{c.title}</option> }
-                                })
-                                .collect_view()
-                        })}
-                    </Select>
-                </div>
-                <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=open_post>
-                    <Icon name=IconName::Megaphone size=14 /> "Broadcast"
-                </Button>
-            </Cluster>
-
-            {move || match items.get() {
-                None => load::note("Loading announcements…"),
-                Some(Err(e)) => load::load_error(&e),
-                Some(Ok(list)) if list.is_empty() => view! {
-                    <EmptyState icon=IconName::Megaphone title="No announcements" description="Broadcasts to this channel appear here." />
-                }.into_any(),
-                Some(Ok(list)) => {
-                    let cards = list.into_iter().map(|a| {
-                        announcement_card(&a, begin_edit, do_delete)
-                    }).collect_view();
-                    view! { <Stack gap=Gap::Md>{cards}</Stack> }.into_any()
-                }
-            }}
-
-            <PostAnnouncementDialog open=post_open channel=channel on_posted=posted />
-            <EditAnnouncementDialog
-                open=edit_open
-                channel=edit_channel
-                message=edit_msg
-                body=edit_body
-                on_saved=edited
-            />
-        </Stack>
-    }
 }
 
 fn announcement_card(
@@ -226,9 +117,6 @@ fn PostAnnouncementDialog(
     let cancel = Callback::new(move |_| open.set(false));
 
     let submit = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
         let Some(cid) = channel.get_untracked() else {
             toast.error("Select a channel to broadcast to.");
             return;
@@ -238,22 +126,16 @@ fn PostAnnouncementDialog(
             toast.error(e.to_string());
             return;
         }
-        submitting.set(true);
         let req = PostAnnouncementRequest {
             channel_id: cid,
             body: b,
         };
-        task::spawn_local(async move {
-            match api::post(&req).await {
-                Ok(_) => {
-                    toast.success("Announcement broadcast");
-                    body.set(String::new());
-                    open.set(false);
-                    on_posted.run(());
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            submitting.set(false);
+        let fut = async move { api::post(&req).await };
+        mutate(submitting, toast, fut, move |_| {
+            toast.success("Announcement broadcast");
+            body.set(String::new());
+            open.set(false);
+            on_posted.run(());
         });
     });
 
@@ -287,9 +169,6 @@ fn EditAnnouncementDialog(
     let cancel = Callback::new(move |_| open.set(false));
 
     let submit = Callback::new(move |_| {
-        if submitting.get_untracked() {
-            return;
-        }
         let (Some(cid), Some(mid)) = (channel.get_untracked(), message.get_untracked()) else {
             return;
         };
@@ -298,18 +177,12 @@ fn EditAnnouncementDialog(
             toast.error(e.to_string());
             return;
         }
-        submitting.set(true);
         let req = EditAnnouncementRequest { body: b };
-        task::spawn_local(async move {
-            match api::edit(cid, mid, &req).await {
-                Ok(_) => {
-                    toast.success("Announcement updated");
-                    open.set(false);
-                    on_saved.run(());
-                }
-                Err(e) => toast.error_from(&e),
-            }
-            submitting.set(false);
+        let fut = async move { api::edit(cid, mid, &req).await };
+        mutate(submitting, toast, fut, move |_| {
+            toast.success("Announcement updated");
+            open.set(false);
+            on_saved.run(());
         });
     });
 
@@ -326,5 +199,115 @@ fn EditAnnouncementDialog(
                 </Button>
             </DialogFooter>
         </Dialog>
+    }
+}
+
+#[component]
+pub fn AnnouncementsIndex() -> impl IntoView {
+    let toast = use_context::<ToastState>().expect("ToastState context");
+    let channels: Loadable<Vec<ChannelSummaryDto>> = Loadable::new();
+    load::load(channels, chat_api::channels());
+    let channel = RwSignal::new(None::<ChannelId>);
+    let items: Loadable<Vec<AnnouncementDto>> = Loadable::new();
+    let reload = Invalidate::new();
+    let post_open = RwSignal::new(false);
+
+    // Default to the General channel once the list loads.
+    Effect::new(move |_| {
+        if channel.get_untracked().is_some() {
+            return;
+        }
+        if let Some(Ok(list)) = channels.get()
+            && let Some(c) = list.iter().find(|c| c.kind == ChannelKind::General)
+        {
+            channel.set(Some(c.id));
+        }
+    });
+
+    Effect::new(move |_| {
+        let _ = reload.get();
+        if let Some(cid) = channel.get() {
+            load::load(items, api::list(cid));
+        }
+    });
+
+    let on_channel =
+        Callback::new(move |s: String| channel.set(Uuid::parse_str(&s).ok().map(ChannelId)));
+    let channel_value =
+        Signal::derive(move || channel.get().map(|c| c.0.to_string()).unwrap_or_default());
+    let open_post = Callback::new(move |_| post_open.set(true));
+    let posted = Callback::new(move |()| reload.bump());
+
+    // Shared edit-dialog target.
+    let edit_open = RwSignal::new(false);
+    let edit_channel = RwSignal::new(None::<ChannelId>);
+    let edit_msg = RwSignal::new(None::<MessageId>);
+    let edit_body = RwSignal::new(String::new());
+
+    let begin_edit = move |a: &AnnouncementDto| {
+        edit_channel.set(Some(a.channel_id));
+        edit_msg.set(Some(a.id));
+        edit_body.set(a.body.clone());
+        edit_open.set(true);
+    };
+    let do_delete = move |cid: ChannelId, mid: MessageId| {
+        task::spawn_local(async move {
+            match api::delete(cid, mid).await {
+                Ok(()) => {
+                    toast.success("Announcement deleted");
+                    reload.bump();
+                }
+                Err(e) => toast.error_from(&e),
+            }
+        });
+    };
+    let edited = Callback::new(move |()| reload.bump());
+    let select_wrap = theme::class("width: 220px;");
+
+    view! {
+        <Stack gap=Gap::Lg>
+            <Cluster gap=Gap::Sm justify="space-between".to_string()>
+                <div class=select_wrap>
+                    <Select value=channel_value on_change=on_channel>
+                        <option value="">"Select a channel…"</option>
+                        {move || channels.get().and_then(Result::ok).map(|l| {
+                            l.into_iter()
+                                .filter(|c| c.kind != ChannelKind::Direct)
+                                .map(|c| {
+                                    let id = c.id.0.to_string();
+                                    view! { <option value=id>{c.title}</option> }
+                                })
+                                .collect_view()
+                        })}
+                    </Select>
+                </div>
+                <Button variant=ButtonVariant::Primary size=ButtonSize::Sm on_click=open_post>
+                    <Icon name=IconName::Megaphone size=14 /> "Broadcast"
+                </Button>
+            </Cluster>
+
+            {move || match items.get() {
+                None => load::note("Loading announcements…"),
+                Some(Err(e)) => load::load_error(&e),
+                Some(Ok(list)) if list.is_empty() => view! {
+                    <EmptyState icon=IconName::Megaphone title="No announcements" description="Broadcasts to this channel appear here." />
+                }.into_any(),
+                Some(Ok(list)) => {
+                    let cards = list.into_iter().map(|a| {
+                        announcement_card(&a, begin_edit, do_delete)
+                    }).collect_view();
+                    view! { <Stack gap=Gap::Md>{cards}</Stack> }.into_any()
+                }
+            }}
+
+            <PostAnnouncementDialog open=post_open channel=channel on_posted=posted />
+            <EditAnnouncementDialog
+                open=edit_open
+                channel=edit_channel
+                message=edit_msg
+                body=edit_body
+                on_saved=edited
+            />
+        </Stack>
     }
 }

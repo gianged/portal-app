@@ -53,7 +53,9 @@ impl DayOffService {
     /// leave) requires enough balance. Emits `DayOffRequested`.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not active, `Validation` for a disallowed past date, `Conflict` if annual-leave balance is insufficient, or a repository / event error if a backend is unavailable.
+    /// Returns `Forbidden` if the actor is not active, `Validation` for a
+    /// disallowed past date, `Conflict` if annual-leave balance is
+    /// insufficient, or a repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn create(&self, actor: UserId, cmd: CreateDayOffCommand) -> Result<DayOff> {
         self.perms.require_active(actor).await?;
@@ -119,11 +121,38 @@ impl DayOffService {
         Ok(day_off)
     }
 
+    async fn emit_decided(
+        &self,
+        day_off: &DayOff,
+        approved: bool,
+        actor: UserId,
+        now: OffsetDateTime,
+    ) {
+        self.events
+            .emit(DomainEvent::DayOffDecided {
+                dayoff_id: day_off.id,
+                user_id: day_off.requester_user_id,
+                approved,
+                actor,
+                at: now,
+            })
+            .await;
+    }
+
+    async fn load(&self, id: DayOffId) -> Result<DayOff> {
+        self.dayoffs
+            .find_by_id(id)
+            .await?
+            .ok_or(Error::NotFound("day_off"))
+    }
+
     /// Leader's decision. Approving a leader-only kind finalizes it; approving an
     /// HR-gated kind advances it to await HR. Emits `DayOffDecided`.
     ///
     /// # Errors
-    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor does not lead the requester's group, `Transition` if the request is not pending, or a repository / event error if a backend is unavailable.
+    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor
+    /// does not lead the requester's group, `Transition` if the request is not
+    /// pending, or a repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, id = ?id))]
     pub async fn leader_decide(
         &self,
@@ -154,7 +183,9 @@ impl DayOffService {
     /// the balance before finalizing. Emits `DayOffDecided`.
     ///
     /// # Errors
-    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor is not HR, `Conflict` if it is not awaiting HR or balance is insufficient, `Transition` for an illegal move, or a repository / event error if a backend is unavailable.
+    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor is
+    /// not HR, `Conflict` if it is not awaiting HR or balance is insufficient,
+    /// `Transition` for an illegal move, or a repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, id = ?id))]
     pub async fn hr_decide(
         &self,
@@ -169,8 +200,7 @@ impl DayOffService {
         }
         let now = OffsetDateTime::now_utc();
         if cmd.approve {
-            // Consume stays BEFORE save: insufficient balance must reject the
-            // approval (business gate, not an obligation).
+            // before save: insufficient balance must reject approval (business gate, not obligation)
             if day_off.kind.consumes_balance() {
                 self.leave
                     .consume(day_off.requester_user_id, day_off.days, day_off.id)
@@ -180,8 +210,7 @@ impl DayOffService {
         } else {
             day_off.reject(actor, cmd.note, now)?;
         }
-        // A save failure after the debit queues a reconcile that refunds
-        // (status is still LeaderApproved).
+        // post-debit save failure: reconcile refunds; status still LeaderApproved
         if let Err(e) = self.dayoffs.save(&day_off).await {
             let e: Error = e.into();
             self.repair
@@ -202,7 +231,9 @@ impl DayOffService {
     /// balance. Emits `DayOffCancelled`.
     ///
     /// # Errors
-    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor is not the requester, `Transition` if the request is terminal, or a repository / event error if a backend is unavailable.
+    /// Returns `NotFound` if the request is missing, `Forbidden` if the actor is
+    /// not the requester, `Transition` if the request is terminal, or a
+    /// repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, id = ?id))]
     pub async fn cancel(&self, actor: UserId, id: DayOffId) -> Result<DayOff> {
         let mut day_off = self.load(id).await?;
@@ -238,7 +269,7 @@ impl DayOffService {
     /// The actor's own requests overlapping `[from, to]`.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not active, or a repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not active, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn list_mine(&self, actor: UserId, from: Date, to: Date) -> Result<Vec<DayOff>> {
         self.perms.require_active(actor).await?;
@@ -248,7 +279,8 @@ impl DayOffService {
     /// Pending requests in a group the actor leads (all kinds).
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not the group's leader, or a repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not the group's leader, or a
+    /// repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, group = ?group))]
     pub async fn list_leader_queue(&self, actor: UserId, group: GroupId) -> Result<Vec<DayOff>> {
         self.perms.require_group_leader(actor, group).await?;
@@ -258,35 +290,10 @@ impl DayOffService {
     /// Leader-approved annual-leave requests awaiting an HR decision.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not HR, or a repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not HR, or a repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn list_hr_queue(&self, actor: UserId) -> Result<Vec<DayOff>> {
         self.perms.require_hr(actor).await?;
         Ok(self.dayoffs.list_pending_for_hr().await?)
-    }
-
-    async fn emit_decided(
-        &self,
-        day_off: &DayOff,
-        approved: bool,
-        actor: UserId,
-        now: OffsetDateTime,
-    ) {
-        self.events
-            .emit(DomainEvent::DayOffDecided {
-                dayoff_id: day_off.id,
-                user_id: day_off.requester_user_id,
-                approved,
-                actor,
-                at: now,
-            })
-            .await;
-    }
-
-    async fn load(&self, id: DayOffId) -> Result<DayOff> {
-        self.dayoffs
-            .find_by_id(id)
-            .await?
-            .ok_or(Error::NotFound("day_off"))
     }
 }

@@ -32,8 +32,7 @@ pub async fn require_service_account(
     mut req: Request,
     next: Next,
 ) -> Result<Response, AppError> {
-    // Per-IP gate ahead of authentication: an unauthenticated flood must not
-    // reach the key hash + lookup.
+    // ahead of authentication: an unauthenticated flood must not reach the key hash + lookup
     let ip = rate_limit::bucket_ip(
         req.extensions().get::<ClientIp>().copied(),
         req.extensions()

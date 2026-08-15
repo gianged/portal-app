@@ -27,6 +27,8 @@ pub enum GroupKind {
     It,
 }
 
+/// One user's place in one group. Deactivated rather than deleted, so history
+/// keeps resolving; `deactivated_at` is the only liveness signal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Membership {
     pub id: MembershipId,
@@ -41,6 +43,9 @@ pub struct Membership {
     pub updated_at: OffsetDateTime,
 }
 
+/// A user's role inside one group. Per-group, not org-wide: the same user can
+/// lead one group and be a plain member of another. Exactly one `Leader` per
+/// group is enforced by a partial unique index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupRole {
@@ -60,6 +65,8 @@ impl Membership {
         self.updated_at = now;
     }
 
+    /// Revives a deactivated membership, resetting `joined_at` so tenure counts
+    /// from the return rather than the original join.
     pub fn rejoin(&mut self, role: GroupRole, now: OffsetDateTime) {
         self.role = role;
         self.joined_at = now;

@@ -15,6 +15,8 @@ use crate::postgres::{
     mappers, outbox,
 };
 
+/// [`ProjectRepository`] over `project.projects`, its collaborator groups, and
+/// its invites.
 pub struct PgProjectRepo {
     pool: PgPool,
 }
@@ -302,9 +304,7 @@ impl ProjectRepository for PgProjectRepo {
 
     #[tracing::instrument(skip_all)]
     async fn save_collaborator(&self, c: &ProjectCollaborator) -> Result<(), RepositoryError> {
-        // fn_no_self_collab trigger blocks owner-as-collaborator, surfacing as a CheckViolation.
-        // (project_id, group_id) conflict no-ops so a retried accept (fresh id
-        // after a crash between the two row writes) converges instead of 409ing.
+        // fn_no_self_collab blocks owner-as-collab; conflict no-op so a retried accept converges
         sqlx::query!(
             r#"INSERT INTO project.project_collaborators
                  (id, project_id, group_id, created_at)

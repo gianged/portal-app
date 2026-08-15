@@ -15,6 +15,8 @@ use crate::postgres::{
     mappers, outbox,
 };
 
+/// [`GroupRepository`] over `org.groups` and `org.memberships`. Archived
+/// groups stay readable by id but drop out of `list_all`.
 pub struct PgGroupRepo {
     pool: PgPool,
 }
@@ -80,8 +82,9 @@ impl From<MembershipRow> for Membership {
     }
 }
 
-// Single upsert statement shared by single and batched saves so the sqlx
-// statement cache serves both. Returns rows affected; 0 = version guard missed.
+/// Single upsert statement shared by single and batched saves so the sqlx
+/// statement cache serves both. Returns rows affected; 0 means the version
+/// guard missed.
 async fn upsert_membership(
     executor: impl PgExecutor<'_>,
     m: &Membership,

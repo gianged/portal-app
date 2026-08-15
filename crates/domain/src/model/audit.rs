@@ -17,6 +17,8 @@ pub struct AuditLog {
     pub occurred_at: OffsetDateTime,
 }
 
+/// What an audit row records. `Transfer` is leadership moving between users;
+/// `StatusChange` is a lifecycle transition, distinct from a field `Update`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditAction {

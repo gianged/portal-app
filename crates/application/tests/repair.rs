@@ -7,8 +7,8 @@ mod support;
 use std::sync::{Arc, atomic::Ordering};
 
 use application::{
-    ChatService, DayOffService, GroupService, LeaveBalanceService, Permissions, PolicyProvider,
-    ProjectService, Repair, RepairJob, RepairService, UserService,
+    AccessProvisioner, ChatService, DayOffService, GroupService, LeaveBalanceService, Permissions,
+    PolicyProvider, ProjectService, Repair, RepairJob, RepairService, UserService,
     commands::{day_off::DecideDayOffCommand, project::CreateProjectCommand},
 };
 use domain::{
@@ -21,7 +21,7 @@ use domain::{
         GroupKind, GroupRole, LeaveGrant, LeaveTransaction, LeaveTxnKind, Project,
         ProjectCollaborator, ProjectStatus, SystemRole, UserStatus,
     },
-    ports::job_queue::QUEUE_REPAIR,
+    ports::job_queue::Queue,
     repository::GroupRepository,
 };
 use time::{Duration, OffsetDateTime};
@@ -110,13 +110,9 @@ async fn sync_group_role_rewrites_only_the_desired_tuple() {
     let member = user(None);
     let g = group(GroupKind::Standard);
     let authz = Arc::new(FakeAuthz::default());
-    let perms = Permissions::new(
-        Arc::new(FakeUsers::default()),
-        Arc::new(FakeGroups::default()),
-        authz.clone(),
-    );
+    let access = AccessProvisioner::new(Arc::new(FakeGroups::default()), authz.clone());
 
-    perms
+    access
         .sync_group_role(member.id, g.id, Some(GroupRole::Leader))
         .await
         .unwrap();
@@ -128,12 +124,8 @@ async fn sync_group_role_rewrites_only_the_desired_tuple() {
 
     // Desired None deletes all three roles and writes nothing.
     let authz = Arc::new(FakeAuthz::default());
-    let perms = Permissions::new(
-        Arc::new(FakeUsers::default()),
-        Arc::new(FakeGroups::default()),
-        authz.clone(),
-    );
-    perms.sync_group_role(member.id, g.id, None).await.unwrap();
+    let access = AccessProvisioner::new(Arc::new(FakeGroups::default()), authz.clone());
+    access.sync_group_role(member.id, g.id, None).await.unwrap();
     assert!(authz.writes().is_empty());
     assert!(has(&authz.deletes(), &subj, "leader", &obj));
     assert!(has(&authz.deletes(), &subj, "sub_leader", &obj));
@@ -157,6 +149,7 @@ async fn create_project_queues_repair_when_grant_fails() {
 
     let authz = Arc::new(FakeAuthz::default());
     authz.fail_writes.store(true, Ordering::SeqCst);
+    let access = Arc::new(AccessProvisioner::new(groups.clone(), authz.clone()));
     let perms = Arc::new(Permissions::new(users, groups, authz));
     let projects = Arc::new(FakeProjects::default());
     let repair_jobs = Arc::new(RecordingJobs::default());
@@ -164,6 +157,7 @@ async fn create_project_queues_repair_when_grant_fails() {
         projects.clone(),
         Arc::new(FakeRequests),
         perms,
+        access,
         events(),
         Arc::new(Repair::new(repair_jobs.clone())),
     );
@@ -190,7 +184,7 @@ async fn create_project_queues_repair_when_grant_fails() {
             .any(|p| p.id == created.entity.id)
     );
     assert!(created.authz_pending);
-    let queued = repair_jobs.on(QUEUE_REPAIR);
+    let queued = repair_jobs.on(Queue::Repair);
     assert_eq!(queued.len(), 1);
     assert!(
         matches!(decode(&queued[0]), RepairJob::SyncProjectTuples { project_id } if project_id == created.entity.id)
@@ -213,6 +207,7 @@ async fn deactivate_user_queues_repairs_when_teardown_fails() {
     let groups = Arc::new(FakeGroups::default());
     let authz = Arc::new(FakeAuthz::default());
     authz.fail_writes.store(true, Ordering::SeqCst);
+    let access = Arc::new(AccessProvisioner::new(groups.clone(), authz.clone()));
     let perms = Arc::new(Permissions::new(users.clone(), groups.clone(), authz));
     let repair_jobs = Arc::new(RecordingJobs::default());
     let revocation = Arc::new(FakeRevocation::default());
@@ -223,6 +218,7 @@ async fn deactivate_user_queues_repairs_when_teardown_fails() {
         Arc::new(FakeRequests),
         Arc::new(FakeChats::default()),
         perms,
+        access,
         events(),
         Arc::new(Repair::new(repair_jobs.clone())),
         revocation,
@@ -242,7 +238,7 @@ async fn deactivate_user_queues_repairs_when_teardown_fails() {
         .unwrap();
     assert_eq!(saved.status, UserStatus::Deactivated);
     let queued: Vec<RepairJob> = repair_jobs
-        .on(QUEUE_REPAIR)
+        .on(Queue::Repair)
         .iter()
         .map(|p| decode(p))
         .collect();
@@ -304,12 +300,14 @@ async fn remove_collaborator_queues_repair_when_revoke_fails() {
 
     let authz = Arc::new(FakeAuthz::default());
     authz.fail_writes.store(true, Ordering::SeqCst);
+    let access = Arc::new(AccessProvisioner::new(groups.clone(), authz.clone()));
     let perms = Arc::new(Permissions::new(users, groups, authz));
     let repair_jobs = Arc::new(RecordingJobs::default());
     let svc = ProjectService::new(
         projects.clone(),
         Arc::new(FakeRequests),
         perms,
+        access,
         events(),
         Arc::new(Repair::new(repair_jobs.clone())),
     );
@@ -319,7 +317,7 @@ async fn remove_collaborator_queues_repair_when_revoke_fails() {
         .expect("removal commits despite failing revoke");
 
     assert!(projects.collaborators.lock().unwrap().is_empty());
-    let queued = repair_jobs.on(QUEUE_REPAIR);
+    let queued = repair_jobs.on(Queue::Repair);
     assert_eq!(queued.len(), 1);
     assert!(matches!(
         decode(&queued[0]),
@@ -392,7 +390,7 @@ async fn hr_decide_save_failure_queues_balance_reconcile() {
             .any(|t| t.kind == LeaveTxnKind::Consume)
     );
     // ...and the reconcile that will refund it is queued.
-    let queued = repair_jobs.on(QUEUE_REPAIR);
+    let queued = repair_jobs.on(Queue::Repair);
     assert_eq!(queued.len(), 1);
     assert!(matches!(
         decode(&queued[0]),
@@ -410,6 +408,7 @@ fn repair_service(
     leave: Arc<FakeLeave>,
     authz: Arc<FakeAuthz>,
 ) -> RepairService {
+    let access = Arc::new(AccessProvisioner::new(groups.clone(), authz.clone()));
     let perms = Arc::new(Permissions::new(users.clone(), groups.clone(), authz));
     RepairService::new(
         users,
@@ -418,7 +417,7 @@ fn repair_service(
         Arc::new(FakeTickets::default()),
         dayoffs.clone(),
         chats,
-        perms.clone(),
+        access,
         leave_service(leave, dayoffs, perms),
         Arc::new(FakeRevocation::default()),
     )
@@ -574,7 +573,7 @@ async fn emit_broadcast_failure_still_enqueues_notify() {
     use application::{DomainEvent, EventBus};
     use domain::error::EventError;
     use domain::ports::event_publisher::EventPublisher;
-    use domain::ports::job_queue::QUEUE_NOTIFICATIONS;
+    use domain::ports::job_queue::Queue;
 
     struct FailingPublisher;
     #[async_trait::async_trait]
@@ -591,7 +590,7 @@ async fn emit_broadcast_failure_still_enqueues_notify() {
         at: OffsetDateTime::now_utc(),
     })
     .await;
-    assert_eq!(jobs.on(QUEUE_NOTIFICATIONS).len(), 1);
+    assert_eq!(jobs.on(Queue::Notifications).len(), 1);
 }
 
 // --- T9: direct-channel self-heal ----------------------------------------------
@@ -619,6 +618,7 @@ async fn open_direct_channel_heals_missing_membership() {
         Arc::new(FakeAuthz::default()),
     ));
     let svc = ChatService::new(
+        chats.clone(),
         chats.clone(),
         users,
         Arc::new(FakeChatAttachments),
@@ -648,6 +648,7 @@ async fn delete_group_archives_and_queues_purge_on_fga_failure() {
 
     let authz = Arc::new(FakeAuthz::default());
     authz.fail_writes.store(true, Ordering::SeqCst);
+    let access = Arc::new(AccessProvisioner::new(groups.clone(), authz.clone()));
     let perms = Arc::new(Permissions::new(users, groups.clone(), authz));
     let repair_jobs = Arc::new(RecordingJobs::default());
     let svc = GroupService::new(
@@ -655,6 +656,7 @@ async fn delete_group_archives_and_queues_purge_on_fga_failure() {
         Arc::new(FakeProjects::default()),
         Arc::new(FakeChats::default()),
         perms,
+        access,
         events(),
         Arc::new(Repair::new(repair_jobs.clone())),
     );
@@ -674,7 +676,7 @@ async fn delete_group_archives_and_queues_purge_on_fga_failure() {
     assert!(stored.archived_at.is_some());
     // Archived groups vanish from the active directory.
     assert!(groups.list_all().await.unwrap().is_empty());
-    let queued = repair_jobs.on(QUEUE_REPAIR);
+    let queued = repair_jobs.on(Queue::Repair);
     assert_eq!(queued.len(), 1);
     assert!(matches!(
         decode(&queued[0]),

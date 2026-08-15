@@ -9,6 +9,9 @@ use domain::{
 
 use crate::postgres::mappers;
 
+/// [`OutboxRepository`] over `audit.outbox_events`. `claim_unprocessed` takes
+/// no lock, so exactly one drainer may run; redelivery is absorbed by the
+/// projector's `event_id` dedup.
 pub struct PgOutboxRepo {
     pool: PgPool,
 }
@@ -24,8 +27,7 @@ impl PgOutboxRepo {
 impl OutboxRepository for PgOutboxRepo {
     #[tracing::instrument(skip_all, fields(limit))]
     async fn claim_unprocessed(&self, limit: u32) -> Result<Vec<OutboxRecord>, RepositoryError> {
-        // Plain read (no lock): projection dedups on the record id, so a double
-        // claim converges. Matches idx_outbox_events_unprocessed.
+        // no lock: projection dedups on record id; matches idx_outbox_events_unprocessed
         let rows = sqlx::query!(
             r#"SELECT id, topic, payload
                FROM audit.outbox_events

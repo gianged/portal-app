@@ -109,6 +109,17 @@ pub(crate) fn row_to_message(channel_id: ChannelId, row: MessageRow) -> Message 
     }
 }
 
+/// Extracts the UUID v7 embedded millisecond timestamp as `OffsetDateTime`.
+fn uuid_v7_timestamp(id: Uuid) -> Result<OffsetDateTime, RepositoryError> {
+    let ts = id
+        .get_timestamp()
+        .ok_or_else(|| RepositoryError::Backend("message id is not a versioned UUID".into()))?;
+    let (secs, nanos) = ts.to_unix();
+    let total_nanos = i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+    OffsetDateTime::from_unix_timestamp_nanos(total_nanos)
+        .map_err(|e| RepositoryError::Backend(format!("invalid message timestamp: {e}")))
+}
+
 /// Row tuple for the `announcements_by_channel` table: `message_id`, `sender_user_id`, `body`, `edited_at`.
 /// `created_at` is derived from the v7 `message_id` timestamp since the schema does not store it.
 pub(crate) type AnnouncementRow = (Uuid, Uuid, String, Option<OffsetDateTime>);
@@ -127,6 +138,17 @@ pub(crate) fn row_to_announcement(
         edited_at,
         created_at,
     })
+}
+
+fn parse_channel_kind(s: &str) -> Result<ChannelKind, RepositoryError> {
+    match s {
+        KIND_GROUP => Ok(ChannelKind::Group),
+        KIND_GENERAL => Ok(ChannelKind::General),
+        KIND_DIRECT => Ok(ChannelKind::Direct),
+        other => Err(RepositoryError::Backend(format!(
+            "unknown channel kind: {other}"
+        ))),
+    }
 }
 
 /// Row tuple for the `channels_by_user` table: `channel_id`, `kind`, `last_read_at`. `user_id` is the partition key, supplied by the caller.
@@ -152,26 +174,4 @@ pub(crate) fn channel_kind_str(kind: ChannelKind) -> &'static str {
         ChannelKind::General => KIND_GENERAL,
         ChannelKind::Direct => KIND_DIRECT,
     }
-}
-
-fn parse_channel_kind(s: &str) -> Result<ChannelKind, RepositoryError> {
-    match s {
-        KIND_GROUP => Ok(ChannelKind::Group),
-        KIND_GENERAL => Ok(ChannelKind::General),
-        KIND_DIRECT => Ok(ChannelKind::Direct),
-        other => Err(RepositoryError::Backend(format!(
-            "unknown channel kind: {other}"
-        ))),
-    }
-}
-
-/// Extracts the UUID v7 embedded millisecond timestamp as `OffsetDateTime`.
-fn uuid_v7_timestamp(id: Uuid) -> Result<OffsetDateTime, RepositoryError> {
-    let ts = id
-        .get_timestamp()
-        .ok_or_else(|| RepositoryError::Backend("message id is not a versioned UUID".into()))?;
-    let (secs, nanos) = ts.to_unix();
-    let total_nanos = i128::from(secs) * 1_000_000_000 + i128::from(nanos);
-    OffsetDateTime::from_unix_timestamp_nanos(total_nanos)
-        .map_err(|e| RepositoryError::Backend(format!("invalid message timestamp: {e}")))
 }

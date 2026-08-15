@@ -13,7 +13,7 @@ use domain::{
 
 use crate::{
     error::{Error, Result},
-    permissions::{Permissions, ServiceAccountScope},
+    permissions::{AccessProvisioner, Permissions, ServiceAccountScope},
 };
 
 /// Prefix marking external API keys, so leaked strings are recognisable.
@@ -34,12 +34,35 @@ pub struct CreatedServiceAccount {
 pub struct ServiceAccountService {
     accounts: Arc<dyn ServiceAccountRepository>,
     perms: Arc<Permissions>,
+    access: Arc<AccessProvisioner>,
+}
+
+/// SHA-256 of the full presented key string. The key is 32 random bytes, so a
+/// fast hash is sufficient; no salt or slow KDF needed.
+fn hash_key(key: &str) -> Vec<u8> {
+    Sha256::digest(key.as_bytes()).to_vec()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        write!(out, "{b:02x}").expect("writing to a String cannot fail");
+    }
+    out
 }
 
 impl ServiceAccountService {
     #[must_use]
-    pub fn new(accounts: Arc<dyn ServiceAccountRepository>, perms: Arc<Permissions>) -> Self {
-        Self { accounts, perms }
+    pub fn new(
+        accounts: Arc<dyn ServiceAccountRepository>,
+        perms: Arc<Permissions>,
+        access: Arc<AccessProvisioner>,
+    ) -> Self {
+        Self {
+            accounts,
+            perms,
+            access,
+        }
     }
 
     /// Creates an account with the given read scopes and returns the plaintext
@@ -82,12 +105,11 @@ impl ServiceAccountService {
         };
         self.accounts.create(&account).await?;
         if let Err(e) = self
-            .perms
+            .access
             .grant_service_account_scopes(account.id, scopes)
             .await
         {
-            // Compensate best-effort: a failed grant must not leave an active
-            // zero-scope account behind.
+            // compensate: failed grant must not leave active zero-scope account
             let mut orphan = account;
             if orphan.revoke(OffsetDateTime::now_utc()).is_ok()
                 && let Err(save_err) = self.accounts.save(&orphan).await
@@ -125,7 +147,7 @@ impl ServiceAccountService {
             .ok_or(Error::NotFound("service account"))?;
         account.revoke(OffsetDateTime::now_utc())?;
         self.accounts.save(&account).await?;
-        self.perms.revoke_service_account_scopes(id).await;
+        self.access.revoke_service_account_scopes(id).await;
         Ok(())
     }
 
@@ -133,7 +155,7 @@ impl ServiceAccountService {
     /// the key is malformed, unknown, or revoked.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all)]
     pub async fn authenticate(&self, presented_key: &str) -> Result<Option<ServiceAccount>> {
         if !presented_key.starts_with(KEY_PREFIX) {
@@ -144,18 +166,4 @@ impl ServiceAccountService {
             .await
             .map_err(Into::into)
     }
-}
-
-/// SHA-256 of the full presented key string. The key is 32 random bytes, so a
-/// fast hash is sufficient; no salt or slow KDF needed.
-fn hash_key(key: &str) -> Vec<u8> {
-    Sha256::digest(key.as_bytes()).to_vec()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(out, "{b:02x}").expect("writing to a String cannot fail");
-    }
-    out
 }

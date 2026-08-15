@@ -27,19 +27,6 @@ use crate::{
     resolve,
 };
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/overtime", routing::post(create).get(list_mine))
-        .route("/overtime/queue/leader", routing::get(leader_queue))
-        .route("/overtime/queue/hr", routing::get(hr_queue))
-        .route("/overtime/{id}/cancel", routing::post(cancel))
-        .route(
-            "/overtime/{id}/leader-decision",
-            routing::post(leader_decision),
-        )
-        .route("/overtime/{id}/hr-decision", routing::post(hr_decision))
-}
-
 #[derive(Deserialize)]
 struct RangeQuery {
     from: Date,
@@ -49,6 +36,40 @@ struct RangeQuery {
 #[derive(Deserialize)]
 struct GroupQuery {
     group: Uuid,
+}
+
+/// Resolves one request's requester + decider summaries.
+async fn single(state: &AppState, overtime: &Overtime) -> Result<OvertimeDto, AppError> {
+    let requester =
+        resolve::user_summary(&state.user, &state.group, overtime.requester_user_id).await?;
+    let leader =
+        resolve::opt_user_summary(&state.user, &state.group, overtime.leader_user_id).await?;
+    let hr = resolve::opt_user_summary(&state.user, &state.group, overtime.hr_user_id).await?;
+    Ok(dto::overtime_dto(overtime, requester, leader, hr))
+}
+
+/// Resolves a batch of requests, deduplicating user lookups.
+async fn many(state: &AppState, list: Vec<Overtime>) -> Result<Vec<OvertimeDto>, AppError> {
+    let mut ids: Vec<UserId> = Vec::with_capacity(list.len() * 3);
+    for o in &list {
+        ids.push(o.requester_user_id);
+        if let Some(l) = o.leader_user_id {
+            ids.push(l);
+        }
+        if let Some(h) = o.hr_user_id {
+            ids.push(h);
+        }
+    }
+    let users = resolve::user_map(&state.user, &state.group, ids).await?;
+    Ok(list
+        .iter()
+        .map(|o| {
+            let requester = resolve::summary_from(&users, o.requester_user_id);
+            let leader = o.leader_user_id.map(|id| resolve::summary_from(&users, id));
+            let hr = o.hr_user_id.map(|id| resolve::summary_from(&users, id));
+            dto::overtime_dto(o, requester, leader, hr)
+        })
+        .collect())
 }
 
 async fn create(
@@ -130,36 +151,15 @@ async fn hr_decision(
     Ok(Json(single(&state, &overtime).await?))
 }
 
-/// Resolves one request's requester + decider summaries.
-async fn single(state: &AppState, overtime: &Overtime) -> Result<OvertimeDto, AppError> {
-    let requester =
-        resolve::user_summary(&state.user, &state.group, overtime.requester_user_id).await?;
-    let leader =
-        resolve::opt_user_summary(&state.user, &state.group, overtime.leader_user_id).await?;
-    let hr = resolve::opt_user_summary(&state.user, &state.group, overtime.hr_user_id).await?;
-    Ok(dto::overtime_dto(overtime, requester, leader, hr))
-}
-
-/// Resolves a batch of requests, deduplicating user lookups.
-async fn many(state: &AppState, list: Vec<Overtime>) -> Result<Vec<OvertimeDto>, AppError> {
-    let mut ids: Vec<UserId> = Vec::with_capacity(list.len() * 3);
-    for o in &list {
-        ids.push(o.requester_user_id);
-        if let Some(l) = o.leader_user_id {
-            ids.push(l);
-        }
-        if let Some(h) = o.hr_user_id {
-            ids.push(h);
-        }
-    }
-    let users = resolve::user_map(&state.user, &state.group, ids).await?;
-    Ok(list
-        .iter()
-        .map(|o| {
-            let requester = resolve::summary_from(&users, o.requester_user_id);
-            let leader = o.leader_user_id.map(|id| resolve::summary_from(&users, id));
-            let hr = o.hr_user_id.map(|id| resolve::summary_from(&users, id));
-            dto::overtime_dto(o, requester, leader, hr)
-        })
-        .collect())
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/overtime", routing::post(create).get(list_mine))
+        .route("/overtime/queue/leader", routing::get(leader_queue))
+        .route("/overtime/queue/hr", routing::get(hr_queue))
+        .route("/overtime/{id}/cancel", routing::post(cancel))
+        .route(
+            "/overtime/{id}/leader-decision",
+            routing::post(leader_decision),
+        )
+        .route("/overtime/{id}/hr-decision", routing::post(hr_decision))
 }

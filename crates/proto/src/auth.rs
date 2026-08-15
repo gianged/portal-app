@@ -26,6 +26,15 @@ impl RequireToken {
     }
 }
 
+/// Compares without short-circuiting on the first mismatched byte. Length still
+/// leaks, which is fine for a fixed-size internal token.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 impl Interceptor for RequireToken {
     fn call(&mut self, request: Request<()>) -> Result<Request<()>, Status> {
         let presented = request
@@ -64,15 +73,6 @@ impl Interceptor for AttachToken {
             .insert(AUTHORIZATION, self.value.clone());
         Ok(request)
     }
-}
-
-/// Compares without short-circuiting on the first mismatched byte. Length still
-/// leaks, which is fine for a fixed-size internal token.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]

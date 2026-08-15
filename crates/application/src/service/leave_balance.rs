@@ -53,7 +53,7 @@ impl LeaveBalanceService {
     /// clamps the remainder into the new ceiling. Emits `LeaveBalanceAdjusted`.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not HR, or a repository / event error if a backend is unavailable.
+    /// Returns `Forbidden` if the actor is not HR, or a repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn set_grant(&self, actor: UserId, cmd: SetLeaveGrantCommand) -> Result<()> {
         self.perms.require_hr(actor).await?;
@@ -99,8 +99,7 @@ impl LeaveBalanceService {
                 0.0,
             ),
         };
-        // Grant and its ledger entry commit in one transaction (absolute
-        // remainder is already written; the ledger records the change).
+        // grant + ledger entry in one transaction; remainder absolute, ledger records delta
         let delta = cmd.days_granted - prev_granted;
         let txn = (delta.abs() > f64::EPSILON).then(|| LeaveTransaction {
             id: LeaveTransactionId(Uuid::now_v7()),
@@ -132,7 +131,8 @@ impl LeaveBalanceService {
     /// `LeaveBalanceAdjusted`.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not HR, `Conflict` if the user has no grant to adjust, or a repository / event error if a backend is unavailable.
+    /// Returns `Forbidden` if the actor is not HR, `Conflict` if the user has no
+    /// grant to adjust, or a repository / event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn adjust(&self, actor: UserId, cmd: AdjustBalanceCommand) -> Result<()> {
         self.perms.require_hr(actor).await?;
@@ -151,8 +151,7 @@ impl LeaveBalanceService {
             grant.days_granted = grant.days_remaining;
         }
         grant.updated_at = now;
-        // Ledger the delta actually applied (the zero clamp may shrink it),
-        // committed atomically with the grant.
+        // ledger delta actually applied; zero clamp may shrink it
         let txn = LeaveTransaction {
             id: LeaveTransactionId(Uuid::now_v7()),
             user_id: cmd.user_id,
@@ -181,17 +180,29 @@ impl LeaveBalanceService {
     /// Ungated; callers authorize first.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all, fields(user = ?user))]
     pub async fn available(&self, user: UserId, asof: Date) -> Result<f64> {
         Ok(self.leave.available(user, asof).await?)
+    }
+
+    /// Self always; otherwise a leader of the member or HR.
+    async fn require_can_view(&self, actor: UserId, target: UserId) -> Result<()> {
+        if actor == target {
+            return Ok(());
+        }
+        if self.perms.is_leader_of_member(actor, target).await? || self.perms.is_hr(actor).await? {
+            return Ok(());
+        }
+        Err(Error::Forbidden)
     }
 
     /// Days available to `target` as of `asof`, gated to self, a leader of the
     /// member, or HR.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor may not view the target's balance, or a repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor may not view the target's balance, or a
+    /// repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, target = ?target))]
     pub async fn balance_of(&self, actor: UserId, target: UserId, asof: Date) -> Result<f64> {
         self.require_can_view(actor, target).await?;
@@ -201,7 +212,8 @@ impl LeaveBalanceService {
     /// `target`'s grants, newest year first, gated like [`Self::balance_of`].
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor may not view the target's balance, or a repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor may not view the target's balance, or a
+    /// repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, target = ?target))]
     pub async fn grants_of(&self, actor: UserId, target: UserId) -> Result<Vec<LeaveGrant>> {
         self.require_can_view(actor, target).await?;
@@ -211,7 +223,7 @@ impl LeaveBalanceService {
     /// Grants plus the ledger entries in `[from, to]`. Ungated; callers authorize.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all, fields(user = ?user))]
     pub async fn statement(
         &self,
@@ -229,7 +241,7 @@ impl LeaveBalanceService {
     /// subtracts approved leave. Returns 0 when the month has no working days.
     ///
     /// # Errors
-    /// Returns `Validation` if `month` is out of range, or a repository error if a backend is unavailable.
+    /// Returns `Validation` if `month` is out of range, or a repository error.
     #[tracing::instrument(skip_all, fields(user = ?user, year, month))]
     pub async fn work_percentage(&self, user: UserId, year: i32, month: u8) -> Result<f64> {
         let m = Month::try_from(month).map_err(|_| Error::Validation("invalid month".into()))?;
@@ -261,7 +273,8 @@ impl LeaveBalanceService {
     /// entries linked to `dayoff_id`. Called when annual leave is HR-approved.
     ///
     /// # Errors
-    /// Returns `Conflict` when the balance is insufficient, or a repository error if the datastore is unavailable.
+    /// Returns `Conflict` when the balance is insufficient, or a repository
+    /// error.
     #[tracing::instrument(skip_all, fields(user = ?user, dayoff = ?dayoff_id))]
     pub async fn consume(&self, user: UserId, days: f64, dayoff_id: DayOffId) -> Result<()> {
         let now = OffsetDateTime::now_utc();
@@ -299,7 +312,7 @@ impl LeaveBalanceService {
     /// call when nothing was consumed (no-op) or already refunded.
     ///
     /// # Errors
-    /// Returns a repository error if the datastore is unavailable.
+    /// Returns a repository error.
     #[tracing::instrument(skip_all, fields(dayoff = ?dayoff_id))]
     pub async fn refund(&self, dayoff_id: DayOffId) -> Result<()> {
         let now = OffsetDateTime::now_utc();
@@ -341,7 +354,7 @@ impl LeaveBalanceService {
     /// Records the expiry month's work percentage when the policy says so.
     ///
     /// # Errors
-    /// Returns a repository / event error if a backend is unavailable.
+    /// Returns a repository / event error.
     #[tracing::instrument(skip_all, fields(asof = ?asof))]
     pub async fn run_expiry(&self, asof: Date) -> Result<()> {
         let policy = self.policy.current();
@@ -360,8 +373,7 @@ impl LeaveBalanceService {
                 let work_pct = if record_pct {
                     let year = g.expires_on.year();
                     let month = u8::from(g.expires_on.month());
-                    // A read failure skips this grant instead of aborting the
-                    // sweep; the next run retries it.
+                    // read failure skips grant, not sweep; next run retries
                     match self.work_percentage(g.user_id, year, month).await {
                         Ok(pct) => Some(pct),
                         Err(e) => {
@@ -400,16 +412,5 @@ impl LeaveBalanceService {
             self.leave.apply(&deltas, &txns).await?;
         }
         Ok(())
-    }
-
-    /// Self always; otherwise a leader of the member or HR.
-    async fn require_can_view(&self, actor: UserId, target: UserId) -> Result<()> {
-        if actor == target {
-            return Ok(());
-        }
-        if self.perms.is_leader_of_member(actor, target).await? || self.perms.is_hr(actor).await? {
-            return Ok(());
-        }
-        Err(Error::Forbidden)
     }
 }

@@ -19,17 +19,29 @@ use crate::{app::AppState, dto, error::AppError, extractors::auth_user::AuthUser
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
 
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/audit/feed", routing::get(feed))
-        .route("/audit", routing::get(for_entity))
-}
-
 #[derive(Deserialize)]
 struct FeedQuery {
     limit: Option<u32>,
     /// RFC 3339 cursor; only rows strictly older than this are returned.
     before: Option<String>,
+}
+
+/// Resolves actor summaries for a batch of rows (one deduped fetch) and maps the
+/// rows to wire DTOs.
+async fn project(state: &AppState, logs: &[AuditLog]) -> Result<Vec<AuditLogDto>, AppError> {
+    let actors = resolve::user_map(
+        &state.user,
+        &state.group,
+        logs.iter().filter_map(|l| l.actor_user_id),
+    )
+    .await?;
+    Ok(logs
+        .iter()
+        .map(|l| {
+            let actor = l.actor_user_id.map(|id| resolve::summary_from(&actors, id));
+            dto::audit_log_dto(l, actor)
+        })
+        .collect())
 }
 
 async fn feed(
@@ -76,20 +88,8 @@ async fn for_entity(
     Ok(Json(project(&state, &logs).await?))
 }
 
-/// Resolves actor summaries for a batch of rows (one deduped fetch) and maps the
-/// rows to wire DTOs.
-async fn project(state: &AppState, logs: &[AuditLog]) -> Result<Vec<AuditLogDto>, AppError> {
-    let actors = resolve::user_map(
-        &state.user,
-        &state.group,
-        logs.iter().filter_map(|l| l.actor_user_id),
-    )
-    .await?;
-    Ok(logs
-        .iter()
-        .map(|l| {
-            let actor = l.actor_user_id.map(|id| resolve::summary_from(&actors, id));
-            dto::audit_log_dto(l, actor)
-        })
-        .collect())
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/audit/feed", routing::get(feed))
+        .route("/audit", routing::get(for_entity))
 }

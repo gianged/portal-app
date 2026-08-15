@@ -16,7 +16,7 @@ use crate::{
     commands::project::{CreateProjectCommand, UpdateProjectMetadataCommand},
     error::{ConflictCode, Error, Result},
     events::{DomainEvent, EventBus},
-    permissions::Permissions,
+    permissions::{AccessProvisioner, Permissions},
     repair::{Created, Repair, RepairJob},
     resilience,
 };
@@ -29,10 +29,15 @@ const OPEN_REQUEST_STATUSES: &[RequestStatus] = &[
     RequestStatus::Review,
 ];
 
+/// Projects, their status lifecycle, and the collaborator invites that widen
+/// access. Gated by the project `viewer` relation rather than a role check, so
+/// a Director reads every project. Cancelling a project cascades into its open
+/// requests.
 pub struct ProjectService {
     projects: Arc<dyn ProjectRepository>,
     requests: Arc<dyn RequestRepository>,
     perms: Arc<Permissions>,
+    access: Arc<AccessProvisioner>,
     events: Arc<EventBus>,
     repair: Arc<Repair>,
 }
@@ -43,6 +48,7 @@ impl ProjectService {
         projects: Arc<dyn ProjectRepository>,
         requests: Arc<dyn RequestRepository>,
         perms: Arc<Permissions>,
+        access: Arc<AccessProvisioner>,
         events: Arc<EventBus>,
         repair: Arc<Repair>,
     ) -> Self {
@@ -50,6 +56,7 @@ impl ProjectService {
             projects,
             requests,
             perms,
+            access,
             events,
             repair,
         }
@@ -58,7 +65,8 @@ impl ProjectService {
     /// Creates a new project owned by the given group, in `Planning` status.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not a leader of the owner group, or a repository, event, or authz-backed repository error if the datastore or event bus is unavailable.
+    /// Returns `Forbidden` if the actor is not a leader of the owner group, or a
+    /// repository, event, or authz-backed repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor))]
     pub async fn create_project(
         &self,
@@ -92,12 +100,11 @@ impl ProjectService {
         self.projects
             .save_project(&project, &[event.outbox_record()])
             .await?;
-        // OpenFGA: bind the project to its owner group (drives owner_member /
-        // viewer) and the company singleton (Director viewer branch).
+        // OpenFGA: owner group drives owner_member/viewer, company singleton the Director branch
         let provisioned = self
             .repair
             .ensure(
-                self.perms
+                self.access
                     .grant_project_created(project.owner_group_id, project.id)
                     .await,
                 RepairJob::SyncProjectTuples {
@@ -112,10 +119,112 @@ impl ProjectService {
         })
     }
 
+    async fn cascade_cancel_open_requests(
+        &self,
+        actor: UserId,
+        project_id: ProjectId,
+    ) -> Result<()> {
+        let now = OffsetDateTime::now_utc();
+        for status in OPEN_REQUEST_STATUSES {
+            let open = self
+                .requests
+                .list_for_project(project_id, Some(*status), None)
+                .await?;
+            for mut request in open {
+                let from = request.status;
+                request.cancel(now)?;
+                let event = DomainEvent::RequestStatusChanged {
+                    request_id: request.id,
+                    project_id,
+                    from,
+                    to: request.status,
+                    actor,
+                    at: now,
+                };
+                self.requests
+                    .save(&request, &[event.outbox_record()])
+                    .await?;
+                self.events.emit(event).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn load(&self, project_id: ProjectId) -> Result<Project> {
+        self.projects
+            .find_by_id(project_id)
+            .await?
+            .ok_or(Error::NotFound("project"))
+    }
+
+    /// Single-shot on purpose (no stale retry): a raced transition must surface
+    /// as a conflict, never chain onto the winner's state (e.g. a cancel
+    /// silently landing after a concurrent hold).
+    async fn transition(
+        &self,
+        actor: UserId,
+        project_id: ProjectId,
+        op: fn(&mut Project, OffsetDateTime) -> std::result::Result<(), TransitionError>,
+    ) -> Result<Project> {
+        let mut project = self.load(project_id).await?;
+        self.perms
+            .require_group_leader(actor, project.owner_group_id)
+            .await?;
+        let from = project.status;
+        let now = OffsetDateTime::now_utc();
+        op(&mut project, now)?;
+        let event = DomainEvent::ProjectStatusChanged {
+            project_id: project.id,
+            from,
+            to: project.status,
+            actor,
+            at: now,
+        };
+        self.projects
+            .save_project(&project, &[event.outbox_record()])
+            .await?;
+        self.events.emit(event).await;
+        Ok(project)
+    }
+
+    /// Terminal transition: validate first, cascade-cancel the open requests,
+    /// and persist the project last so a mid-cascade failure leaves the
+    /// endpoint retryable. Single-shot for the same reason as
+    /// [`Self::transition`].
+    async fn terminal_transition(
+        &self,
+        actor: UserId,
+        project_id: ProjectId,
+        op: fn(&mut Project, OffsetDateTime) -> std::result::Result<(), TransitionError>,
+    ) -> Result<Project> {
+        let mut project = self.load(project_id).await?;
+        self.perms
+            .require_group_leader(actor, project.owner_group_id)
+            .await?;
+        let from = project.status;
+        let now = OffsetDateTime::now_utc();
+        op(&mut project, now)?;
+        self.cascade_cancel_open_requests(actor, project_id).await?;
+        let event = DomainEvent::ProjectStatusChanged {
+            project_id: project.id,
+            from,
+            to: project.status,
+            actor,
+            at: now,
+        };
+        self.projects
+            .save_project(&project, &[event.outbox_record()])
+            .await?;
+        self.events.emit(event).await;
+        Ok(project)
+    }
+
     /// Updates the project's name and/or description.
     ///
     /// # Errors
-    /// Returns `NotFound` if the project does not exist, `Forbidden` if the actor is not a leader or sub-leader of the owner group, or a repository or event error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the project does not exist, `Forbidden` if the
+    /// actor is not a leader or sub-leader of the owner group, or a repository
+    /// or event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, project_id = ?project_id))]
     pub async fn update_metadata(
         &self,
@@ -156,7 +265,9 @@ impl ProjectService {
     /// Sets the project's manual completion percentage (0-100).
     ///
     /// # Errors
-    /// Returns `NotFound` if the project does not exist, `Forbidden` if the actor is not a leader or sub-leader of the owner group, or a repository or event error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the project does not exist, `Forbidden` if the
+    /// actor is not a leader or sub-leader of the owner group, or a repository
+    /// or event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, project_id = ?project_id))]
     pub async fn set_progress(
         &self,
@@ -172,8 +283,7 @@ impl ProjectService {
             let before = project.clone();
             let now = OffsetDateTime::now_utc();
             project.set_progress(progress, now);
-            // Reuse the metadata-updated event; before/after carry the full project,
-            // so the progress change is captured for audit without a new event variant.
+            // metadata-updated reused: before/after already carry progress, no new variant
             let event = DomainEvent::ProjectMetadataUpdated {
                 project_id: project.id,
                 actor,
@@ -193,7 +303,9 @@ impl ProjectService {
     /// Transitions the project to `Active`.
     ///
     /// # Errors
-    /// Returns `NotFound` if the project does not exist, `Forbidden` if the actor is not a leader of the owner group, `Transition` if the project is not in an activatable state, or a repository or event error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the project does not exist, `Forbidden` if the
+    /// actor is not a leader of the owner group, `Transition` if the project is
+    /// not in an activatable state, or a repository or event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, project_id = ?project_id))]
     pub async fn activate(&self, actor: UserId, project_id: ProjectId) -> Result<Project> {
         self.transition(actor, project_id, Project::activate).await
@@ -202,7 +314,10 @@ impl ProjectService {
     /// Transitions the project to `OnHold`.
     ///
     /// # Errors
-    /// Returns `NotFound` if the project does not exist, `Forbidden` if the actor is not a leader of the owner group, `Transition` if the project cannot be put on hold from its current state, or a repository or event error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the project does not exist, `Forbidden` if the
+    /// actor is not a leader of the owner group, `Transition` if the project
+    /// cannot be put on hold from its current state, or a repository or event
+    /// error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, project_id = ?project_id))]
     pub async fn hold(&self, actor: UserId, project_id: ProjectId) -> Result<Project> {
         self.transition(actor, project_id, Project::hold).await
@@ -211,7 +326,9 @@ impl ProjectService {
     /// Resumes an on-hold project back to `Active`.
     ///
     /// # Errors
-    /// Returns `NotFound` if the project does not exist, `Forbidden` if the actor is not a leader of the owner group, `Transition` if the project is not on hold, or a repository or event error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the project does not exist, `Forbidden` if the
+    /// actor is not a leader of the owner group, `Transition` if the project is
+    /// not on hold, or a repository or event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, project_id = ?project_id))]
     pub async fn resume(&self, actor: UserId, project_id: ProjectId) -> Result<Project> {
         self.transition(actor, project_id, Project::resume).await
@@ -220,7 +337,10 @@ impl ProjectService {
     /// Transitions the project to `Completed` and cascade-cancels its open requests.
     ///
     /// # Errors
-    /// Returns `NotFound` if the project does not exist, `Forbidden` if the actor is not a leader of the owner group, `Transition` if the project cannot be completed from its current state (or an open request cannot be cancelled), or a repository or event error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the project does not exist, `Forbidden` if the
+    /// actor is not a leader of the owner group, `Transition` if the project
+    /// cannot be completed from its current state (or an open request cannot be
+    /// cancelled), or a repository or event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, project_id = ?project_id))]
     pub async fn complete(&self, actor: UserId, project_id: ProjectId) -> Result<Project> {
         self.terminal_transition(actor, project_id, Project::complete)
@@ -230,7 +350,10 @@ impl ProjectService {
     /// Transitions the project to `Cancelled` and cascade-cancels its open requests.
     ///
     /// # Errors
-    /// Returns `NotFound` if the project does not exist, `Forbidden` if the actor is not a leader of the owner group, `Transition` if the project cannot be cancelled from its current state (or an open request cannot be cancelled), or a repository or event error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the project does not exist, `Forbidden` if the
+    /// actor is not a leader of the owner group, `Transition` if the project
+    /// cannot be cancelled from its current state (or an open request cannot be
+    /// cancelled), or a repository or event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, project_id = ?project_id))]
     pub async fn cancel(&self, actor: UserId, project_id: ProjectId) -> Result<Project> {
         self.terminal_transition(actor, project_id, Project::cancel)
@@ -240,7 +363,11 @@ impl ProjectService {
     /// Invites a group to collaborate on the project, creating a pending invite.
     ///
     /// # Errors
-    /// Returns `NotFound` if the project does not exist, `Forbidden` if the actor is not a leader of the owner group, `Validation` if the target group is the owner group, `Conflict` if the project is not active or the group is already a collaborator or already has a pending invite, or a repository or event error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the project does not exist, `Forbidden` if the
+    /// actor is not a leader of the owner group, `Validation` if the target
+    /// group is the owner group, `Conflict` if the project is not active or the
+    /// group is already a collaborator or already has a pending invite, or a
+    /// repository or event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, project_id = ?project_id, target_group = ?target_group))]
     pub async fn invite_group(
         &self,
@@ -301,7 +428,9 @@ impl ProjectService {
     /// Accepts a pending invite, adding the invited group as a collaborator.
     ///
     /// # Errors
-    /// Returns `NotFound` if the invite does not exist, `Forbidden` if the actor is not a leader of the invited group, `Transition` if the invite is not pending, or a repository, event, or authz-backed repository error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the invite does not exist, `Forbidden` if the actor
+    /// is not a leader of the invited group, `Transition` if the invite is not
+    /// pending, or a repository, event, or authz-backed repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, invite_id = ?invite_id))]
     pub async fn accept_invite(
         &self,
@@ -338,12 +467,11 @@ impl ProjectService {
         self.projects
             .save_invite(&invite, &[event.outbox_record()])
             .await?;
-        // OpenFGA: the invited group's members become collaborator_member -> viewer;
-        // later membership changes propagate via the group's member tuples.
+        // OpenFGA: collaborator_member -> viewer; later membership changes ride group tuples
         let provisioned = self
             .repair
             .ensure(
-                self.perms
+                self.access
                     .grant_project_collaborator(invite.invited_group_id, invite.project_id)
                     .await,
                 RepairJob::SyncCollaboratorTuple {
@@ -362,7 +490,9 @@ impl ProjectService {
     /// Declines a pending invite on behalf of the invited group.
     ///
     /// # Errors
-    /// Returns `NotFound` if the invite does not exist, `Forbidden` if the actor is not a leader of the invited group, `Transition` if the invite is not pending, or a repository or event error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the invite does not exist, `Forbidden` if the actor
+    /// is not a leader of the invited group, `Transition` if the invite is not
+    /// pending, or a repository or event error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, invite_id = ?invite_id))]
     pub async fn decline_invite(
         &self,
@@ -397,7 +527,10 @@ impl ProjectService {
     /// Revokes a pending invite on behalf of the project's owner group.
     ///
     /// # Errors
-    /// Returns `NotFound` if the invite or its project does not exist, `Forbidden` if the actor is not a leader of the owner group, `Transition` if the invite is not pending, or a repository or event error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the invite or its project does not exist,
+    /// `Forbidden` if the actor is not a leader of the owner group,
+    /// `Transition` if the invite is not pending, or a repository or event
+    /// error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, invite_id = ?invite_id))]
     pub async fn revoke_invite(
         &self,
@@ -433,7 +566,9 @@ impl ProjectService {
     /// Removes a collaborator group from the project.
     ///
     /// # Errors
-    /// Returns `NotFound` if the project does not exist or the group is not a collaborator, `Forbidden` if the actor is not a leader of the owner group, or a repository, event, or authz-backed repository error if the datastore or event bus is unavailable.
+    /// Returns `NotFound` if the project does not exist or the group is not a
+    /// collaborator, `Forbidden` if the actor is not a leader of the owner
+    /// group, or a repository, event, or authz-backed repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, project_id = ?project_id, group_id = ?group_id))]
     pub async fn remove_collaborator(
         &self,
@@ -462,7 +597,7 @@ impl ProjectService {
             .await?;
         self.repair
             .ensure(
-                self.perms
+                self.access
                     .revoke_project_collaborator(group_id, project_id)
                     .await,
                 RepairJob::SyncCollaboratorTuple {
@@ -478,7 +613,8 @@ impl ProjectService {
     /// Finds a project the actor is permitted to view.
     ///
     /// # Errors
-    /// Returns `NotFound` if the project does not exist, `Forbidden` if the actor cannot view it, or a repository or authz-backed repository error if the datastore is unavailable.
+    /// Returns `NotFound` if the project does not exist, `Forbidden` if the
+    /// actor cannot view it, or a repository or authz-backed repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, id = ?id))]
     pub async fn find(&self, actor: UserId, id: ProjectId) -> Result<Project> {
         let project = self.load(id).await?;
@@ -489,7 +625,8 @@ impl ProjectService {
     /// Lists the project's collaborator groups.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor cannot view the project, or a repository or authz-backed repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor cannot view the project, or a repository
+    /// or authz-backed repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, project_id = ?project_id))]
     pub async fn list_collaborators(
         &self,
@@ -505,7 +642,8 @@ impl ProjectService {
     /// Lists projects owned by the given group.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not a member of the group, or a repository or authz-backed repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not a member of the group, or a
+    /// repository or authz-backed repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, group_id = ?group_id))]
     pub async fn list_for_owner_group(
         &self,
@@ -520,7 +658,8 @@ impl ProjectService {
     /// Lists pending invites addressed to the given group.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor is not a leader or sub-leader of the group, or a repository or authz-backed repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor is not a leader or sub-leader of the
+    /// group, or a repository or authz-backed repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, group_id = ?group_id))]
     pub async fn list_pending_invites_for_group(
         &self,
@@ -539,7 +678,8 @@ impl ProjectService {
     /// Lists pending invites issued for the given project.
     ///
     /// # Errors
-    /// Returns `Forbidden` if the actor cannot view the project, or a repository or authz-backed repository error if the datastore is unavailable.
+    /// Returns `Forbidden` if the actor cannot view the project, or a repository
+    /// or authz-backed repository error.
     #[tracing::instrument(skip_all, fields(actor = ?actor, project_id = ?project_id))]
     pub async fn list_pending_invites_for_project(
         &self,
@@ -553,104 +693,5 @@ impl ProjectService {
             .projects
             .list_pending_invites_for_project(project_id)
             .await?)
-    }
-
-    /// Single-shot on purpose (no stale retry): a raced transition must surface
-    /// as a conflict, never chain onto the winner's state (e.g. a cancel
-    /// silently landing after a concurrent hold).
-    async fn transition(
-        &self,
-        actor: UserId,
-        project_id: ProjectId,
-        op: fn(&mut Project, OffsetDateTime) -> std::result::Result<(), TransitionError>,
-    ) -> Result<Project> {
-        let mut project = self.load(project_id).await?;
-        self.perms
-            .require_group_leader(actor, project.owner_group_id)
-            .await?;
-        let from = project.status;
-        let now = OffsetDateTime::now_utc();
-        op(&mut project, now)?;
-        let event = DomainEvent::ProjectStatusChanged {
-            project_id: project.id,
-            from,
-            to: project.status,
-            actor,
-            at: now,
-        };
-        self.projects
-            .save_project(&project, &[event.outbox_record()])
-            .await?;
-        self.events.emit(event).await;
-        Ok(project)
-    }
-
-    /// Terminal transition: validate first, cascade-cancel the open requests, and
-    /// persist the project last so a mid-cascade failure leaves the endpoint retryable.
-    /// Single-shot for the same reason as [`Self::transition`].
-    async fn terminal_transition(
-        &self,
-        actor: UserId,
-        project_id: ProjectId,
-        op: fn(&mut Project, OffsetDateTime) -> std::result::Result<(), TransitionError>,
-    ) -> Result<Project> {
-        let mut project = self.load(project_id).await?;
-        self.perms
-            .require_group_leader(actor, project.owner_group_id)
-            .await?;
-        let from = project.status;
-        let now = OffsetDateTime::now_utc();
-        op(&mut project, now)?;
-        self.cascade_cancel_open_requests(actor, project_id).await?;
-        let event = DomainEvent::ProjectStatusChanged {
-            project_id: project.id,
-            from,
-            to: project.status,
-            actor,
-            at: now,
-        };
-        self.projects
-            .save_project(&project, &[event.outbox_record()])
-            .await?;
-        self.events.emit(event).await;
-        Ok(project)
-    }
-
-    async fn cascade_cancel_open_requests(
-        &self,
-        actor: UserId,
-        project_id: ProjectId,
-    ) -> Result<()> {
-        let now = OffsetDateTime::now_utc();
-        for status in OPEN_REQUEST_STATUSES {
-            let open = self
-                .requests
-                .list_for_project(project_id, Some(*status), None)
-                .await?;
-            for mut request in open {
-                let from = request.status;
-                request.cancel(now)?;
-                let event = DomainEvent::RequestStatusChanged {
-                    request_id: request.id,
-                    project_id,
-                    from,
-                    to: request.status,
-                    actor,
-                    at: now,
-                };
-                self.requests
-                    .save(&request, &[event.outbox_record()])
-                    .await?;
-                self.events.emit(event).await;
-            }
-        }
-        Ok(())
-    }
-
-    async fn load(&self, project_id: ProjectId) -> Result<Project> {
-        self.projects
-            .find_by_id(project_id)
-            .await?
-            .ok_or(Error::NotFound("project"))
     }
 }

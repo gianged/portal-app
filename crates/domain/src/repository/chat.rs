@@ -7,8 +7,10 @@ use crate::{
     model::{Announcement, Channel, ChannelKind, ChannelMembership, Message},
 };
 
+/// Channels and the per-user rows that make one visible in someone's list.
+/// Scylla-backed, like the two chat ports below.
 #[async_trait]
-pub trait ChatRepository: Send + Sync {
+pub trait ChannelRepository: Send + Sync {
     async fn find_channel(&self, id: ChannelId) -> Result<Option<Channel>, RepositoryError>;
 
     /// Lookup using the `direct_channel_by_users` table; users may be passed in any
@@ -58,7 +60,11 @@ pub trait ChatRepository: Send + Sync {
         channel_id: ChannelId,
         at: OffsetDateTime,
     ) -> Result<(), RepositoryError>;
+}
 
+/// The message log itself, partitioned by channel.
+#[async_trait]
+pub trait MessageRepository: Send + Sync {
     /// Reverse-chronological page of messages. `before` cursors at a known
     /// `MessageId` (exclusive) for pagination; `None` returns the latest page.
     async fn list_messages(
@@ -85,7 +91,12 @@ pub trait ChatRepository: Send + Sync {
         }
         Ok(())
     }
+}
 
+/// The announcement rail, which mirrors every entry into the channel timeline so
+/// the two can only be read and written as a pair.
+#[async_trait]
+pub trait AnnouncementRepository: Send + Sync {
     async fn find_announcement(
         &self,
         channel_id: ChannelId,

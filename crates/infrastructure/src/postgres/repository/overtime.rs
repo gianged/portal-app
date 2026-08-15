@@ -12,6 +12,7 @@ use domain::{
 
 use crate::postgres::{enums::SqlOvertimeStatus, mappers};
 
+/// [`OvertimeRepository`] over `attendance.overtime`.
 pub struct PgOvertimeRepo {
     pool: PgPool,
 }

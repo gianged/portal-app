@@ -8,6 +8,14 @@ use infrastructure::{
     telemetry::{LogFormat, TelemetryConfig},
 };
 
+fn required(key: &str) -> anyhow::Result<String> {
+    env::var(key).with_context(|| format!("missing required env var {key}"))
+}
+
+fn optional(key: &str, default: &str) -> String {
+    env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
 /// Telemetry settings, read separately so the log sinks stand up before the rest
 /// of config is parsed.
 #[must_use]
@@ -93,6 +101,58 @@ pub struct SmtpConfig {
     /// From address on outgoing mail.
     pub from: String,
     pub tls: SmtpTls,
+}
+
+/// Parses the SMTP settings; `None` when `EMAIL_ENABLED` is false.
+fn smtp_from_env() -> anyhow::Result<Option<SmtpConfig>> {
+    let enabled: bool = optional("EMAIL_ENABLED", "false")
+        .parse()
+        .context("invalid EMAIL_ENABLED (expected true/false)")?;
+    let tls = match optional("SMTP_TLS", "starttls").as_str() {
+        "starttls" => SmtpTls::StartTls,
+        "none" => SmtpTls::None,
+        _ => anyhow::bail!("invalid SMTP_TLS (expected starttls or none)"),
+    };
+    if !enabled {
+        return Ok(None);
+    }
+    Ok(Some(SmtpConfig {
+        host: env::var("SMTP_HOST")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .context("EMAIL_ENABLED=true requires SMTP_HOST")?,
+        port: optional("SMTP_PORT", "587")
+            .parse()
+            .context("invalid SMTP_PORT")?,
+        username: env::var("SMTP_USERNAME").ok().filter(|s| !s.is_empty()),
+        password: env::var("SMTP_PASSWORD").ok().filter(|s| !s.is_empty()),
+        from: env::var("SMTP_FROM")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .context("EMAIL_ENABLED=true requires SMTP_FROM")?,
+        tls,
+    }))
+}
+
+/// Hours-valued sweep interval; rejects zero, which would panic `tokio::time::interval`.
+fn interval_hours(key: &str, default: &str) -> anyhow::Result<std::time::Duration> {
+    let hours: u64 = optional(key, default)
+        .parse()
+        .with_context(|| format!("invalid {key}"))?;
+    anyhow::ensure!(hours > 0, "{key} must be > 0");
+    Ok(std::time::Duration::from_secs(hours * 3600))
+}
+
+/// Like [`required`] but rejects brute-forceable values and `.env.example` placeholders.
+fn required_secret(key: &str) -> anyhow::Result<String> {
+    let value = required(key)?;
+    if value.len() < 32 || value.starts_with("change-me") {
+        anyhow::bail!(
+            "{key} must be a random secret of at least 32 bytes; generate one with \
+             `openssl rand -hex 32`"
+        );
+    }
+    Ok(value)
 }
 
 /// Parses worker configuration from the process environment.
@@ -209,64 +269,4 @@ pub fn from_env() -> anyhow::Result<Config> {
         flex_recon_enabled,
         flex_recon_interval,
     })
-}
-
-/// Parses the SMTP settings; `None` when `EMAIL_ENABLED` is false.
-fn smtp_from_env() -> anyhow::Result<Option<SmtpConfig>> {
-    let enabled: bool = optional("EMAIL_ENABLED", "false")
-        .parse()
-        .context("invalid EMAIL_ENABLED (expected true/false)")?;
-    let tls = match optional("SMTP_TLS", "starttls").as_str() {
-        "starttls" => SmtpTls::StartTls,
-        "none" => SmtpTls::None,
-        _ => anyhow::bail!("invalid SMTP_TLS (expected starttls or none)"),
-    };
-    if !enabled {
-        return Ok(None);
-    }
-    Ok(Some(SmtpConfig {
-        host: env::var("SMTP_HOST")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .context("EMAIL_ENABLED=true requires SMTP_HOST")?,
-        port: optional("SMTP_PORT", "587")
-            .parse()
-            .context("invalid SMTP_PORT")?,
-        username: env::var("SMTP_USERNAME").ok().filter(|s| !s.is_empty()),
-        password: env::var("SMTP_PASSWORD").ok().filter(|s| !s.is_empty()),
-        from: env::var("SMTP_FROM")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .context("EMAIL_ENABLED=true requires SMTP_FROM")?,
-        tls,
-    }))
-}
-
-/// Hours-valued sweep interval; rejects zero, which would panic `tokio::time::interval`.
-fn interval_hours(key: &str, default: &str) -> anyhow::Result<std::time::Duration> {
-    let hours: u64 = optional(key, default)
-        .parse()
-        .with_context(|| format!("invalid {key}"))?;
-    anyhow::ensure!(hours > 0, "{key} must be > 0");
-    Ok(std::time::Duration::from_secs(hours * 3600))
-}
-
-fn required(key: &str) -> anyhow::Result<String> {
-    env::var(key).with_context(|| format!("missing required env var {key}"))
-}
-
-fn optional(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
-}
-
-/// Like [`required`] but rejects brute-forceable values and `.env.example` placeholders.
-fn required_secret(key: &str) -> anyhow::Result<String> {
-    let value = required(key)?;
-    if value.len() < 32 || value.starts_with("change-me") {
-        anyhow::bail!(
-            "{key} must be a random secret of at least 32 bytes; generate one with \
-             `openssl rand -hex 32`"
-        );
-    }
-    Ok(value)
 }

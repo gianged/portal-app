@@ -58,8 +58,7 @@ impl HealthCheck for PgHealthCheck {
     #[tracing::instrument(skip_all)]
     async fn ping(&self) -> Result<(), HealthError> {
         with_timeout(async {
-            // A constant liveness ping needs no compile-time check; the typed
-            // query macros are reserved for the repositories that map rows.
+            // constant liveness ping: no compile-time check to earn, unlike row-mapping repos
             sqlx::query("SELECT 1")
                 .execute(&self.pool)
                 .await
@@ -187,7 +186,7 @@ impl HealthCheck for OpenFgaHealthCheck {
 }
 
 /// Workers-gRPC probe: standard `grpc.health.v1/Check` against the workers'
-/// ingest plane. Non-gating in readiness — dispatch falls back to apalis.
+/// ingest plane. Non-gating in readiness; dispatch falls back to apalis.
 pub struct WorkersGrpcHealthCheck {
     channel: Channel,
 }

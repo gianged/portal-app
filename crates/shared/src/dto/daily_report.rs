@@ -4,6 +4,7 @@ use time::{Date, OffsetDateTime};
 use crate::dto::{
     common::UserSummaryDto,
     ids::{DailyReportEntryId, DailyReportId, RequestId},
+    wire_enum,
 };
 
 /// Mirrors `domain::model::DailyReportStatus`.
@@ -28,42 +29,12 @@ impl DailyReportStatus {
     }
 }
 
-/// Mirrors `domain::model::DailyReportEntryKind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DailyReportEntryKind {
-    RequestWork,
-    Learning,
-    Other,
-}
-
-impl DailyReportEntryKind {
-    /// Every variant, for building select options.
-    pub const ALL: [Self; 3] = [Self::RequestWork, Self::Learning, Self::Other];
-
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::RequestWork => "Request work",
-            Self::Learning => "Learning",
-            Self::Other => "Other",
-        }
-    }
-
-    /// Canonical wire string (the serde `snake_case` tag).
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::RequestWork => "request_work",
-            Self::Learning => "learning",
-            Self::Other => "other",
-        }
-    }
-
-    /// Parses a wire string produced by [`Self::as_str`].
-    #[must_use]
-    pub fn from_wire(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|v| v.as_str() == s)
+wire_enum! {
+    /// Mirrors `domain::model::DailyReportEntryKind`.
+    DailyReportEntryKind {
+        RequestWork => "request_work" | "Request work",
+        Learning => "learning" | "Learning",
+        Other => "other" | "Other",
     }
 }
 
@@ -124,20 +95,4 @@ pub struct ReviewDailyReportRequest {
     pub approve: bool,
     #[serde(default)]
     pub note: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::DailyReportEntryKind;
-
-    #[test]
-    fn wire_helpers_match_serde() {
-        for k in DailyReportEntryKind::ALL {
-            assert_eq!(
-                serde_json::to_string(&k).unwrap(),
-                format!("\"{}\"", k.as_str())
-            );
-            assert_eq!(DailyReportEntryKind::from_wire(k.as_str()), Some(k));
-        }
-    }
 }

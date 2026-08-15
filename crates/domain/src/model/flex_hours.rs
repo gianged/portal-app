@@ -50,6 +50,7 @@ impl FlexStatus {
         }
     }
 
+    /// Legal from `Pending` only; the single leader decision. Terminal.
     pub const fn try_approve(self) -> Result<Self, TransitionError> {
         match self {
             Self::Pending => Ok(Self::Approved),
@@ -59,6 +60,7 @@ impl FlexStatus {
         }
     }
 
+    /// Legal from `Pending` only. Terminal.
     pub const fn try_reject(self) -> Result<Self, TransitionError> {
         match self {
             Self::Pending => Ok(Self::Rejected),
@@ -68,6 +70,7 @@ impl FlexStatus {
         }
     }
 
+    /// Owner withdrawing; legal from `Pending` only.
     pub const fn try_cancel(self) -> Result<Self, TransitionError> {
         match self {
             Self::Pending => Ok(Self::Cancelled),

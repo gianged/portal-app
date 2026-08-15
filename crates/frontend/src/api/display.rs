@@ -25,6 +25,30 @@ pub struct ErrorDisplay {
     pub severity: Severity,
 }
 
+/// Server faults send a deliberately generic wire message; replace it with
+/// friendlier copy. Every other code carries useful detail, so keep it.
+fn body_for(code: ErrorCode, server_message: &str) -> String {
+    match code {
+        ErrorCode::Internal | ErrorCode::Unknown => {
+            "Something went wrong on our end. Please try again in a moment.".to_owned()
+        }
+        _ => server_message.to_owned(),
+    }
+}
+
+fn severity_for(code: ErrorCode) -> Severity {
+    match code {
+        ErrorCode::Internal | ErrorCode::Unknown => Severity::Danger,
+        ErrorCode::Validation
+        | ErrorCode::Conflict
+        | ErrorCode::RateLimited
+        | ErrorCode::Forbidden => Severity::Warning,
+        ErrorCode::NotFound | ErrorCode::Unauthenticated | ErrorCode::InvalidCredentials => {
+            Severity::Info
+        }
+    }
+}
+
 impl From<&FrontendError> for ErrorDisplay {
     fn from(err: &FrontendError) -> Self {
         match err {
@@ -72,30 +96,6 @@ impl From<&FrontendError> for ErrorDisplay {
                     severity: severity_for(code),
                 }
             }
-        }
-    }
-}
-
-/// Server faults send a deliberately generic wire message; replace it with
-/// friendlier copy. Every other code carries useful detail, so keep it.
-fn body_for(code: ErrorCode, server_message: &str) -> String {
-    match code {
-        ErrorCode::Internal | ErrorCode::Unknown => {
-            "Something went wrong on our end. Please try again in a moment.".to_owned()
-        }
-        _ => server_message.to_owned(),
-    }
-}
-
-fn severity_for(code: ErrorCode) -> Severity {
-    match code {
-        ErrorCode::Internal | ErrorCode::Unknown => Severity::Danger,
-        ErrorCode::Validation
-        | ErrorCode::Conflict
-        | ErrorCode::RateLimited
-        | ErrorCode::Forbidden => Severity::Warning,
-        ErrorCode::NotFound | ErrorCode::Unauthenticated | ErrorCode::InvalidCredentials => {
-            Severity::Info
         }
     }
 }

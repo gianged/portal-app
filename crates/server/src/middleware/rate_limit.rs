@@ -54,6 +54,31 @@ pub struct RateLimits {
     pub ext_ip: u64,
 }
 
+/// Limiter identity for the auth planes: trusted-proxy client IP, then the raw
+/// peer, then a shared `unknown` bucket (e.g. under `oneshot` tests).
+#[must_use]
+pub fn bucket_ip(client_ip: Option<ClientIp>, peer: Option<SocketAddr>) -> String {
+    client_ip.map_or_else(
+        || peer.map_or_else(|| "unknown".to_owned(), |p| p.ip().to_string()),
+        |c| c.0.to_string(),
+    )
+}
+
+/// Increments `bucket` and rejects with 429 once the count passes `limit`. A
+/// backend failure surfaces as the wrapped limiter error (500), never a silent
+/// bypass.
+pub async fn enforce(state: &AppState, bucket: &str, limit: u64) -> Result<(), AppError> {
+    let count = state
+        .rate_limiter
+        .incr(bucket)
+        .await
+        .map_err(application::Error::from)?;
+    if count > limit {
+        return Err(AppError::RateLimited);
+    }
+    Ok(())
+}
+
 /// Per-IP limiter for the public auth routes. Prefers the trusted-proxy-resolved
 /// [`ClientIp`] the allowlist gate inserted (behind a proxy the raw peer is the
 /// proxy, which would collapse every user into one bucket), falling back to the
@@ -72,16 +97,6 @@ pub async fn per_ip(
     );
     enforce(&state, &format!("login:{ip}"), state.rate_limits.auth_ip).await?;
     Ok(next.run(req).await)
-}
-
-/// Limiter identity for the auth planes: trusted-proxy client IP, then the raw
-/// peer, then a shared `unknown` bucket (e.g. under `oneshot` tests).
-#[must_use]
-pub fn bucket_ip(client_ip: Option<ClientIp>, peer: Option<SocketAddr>) -> String {
-    client_ip.map_or_else(
-        || peer.map_or_else(|| "unknown".to_owned(), |p| p.ip().to_string()),
-        |c| c.0.to_string(),
-    )
 }
 
 /// Per-user limiter for the protected API. Runs after the auth layer, so the
@@ -115,19 +130,4 @@ pub async fn within_chat_rate(state: &AppState, uid: UserId) -> bool {
             true
         }
     }
-}
-
-/// Increments `bucket` and rejects with 429 once the count passes `limit`. A
-/// backend failure surfaces as the wrapped limiter error (500), never a silent
-/// bypass.
-pub async fn enforce(state: &AppState, bucket: &str, limit: u64) -> Result<(), AppError> {
-    let count = state
-        .rate_limiter
-        .incr(bucket)
-        .await
-        .map_err(application::Error::from)?;
-    if count > limit {
-        return Err(AppError::RateLimited);
-    }
-    Ok(())
 }

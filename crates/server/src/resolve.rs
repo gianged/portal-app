@@ -76,6 +76,14 @@ fn compute_role(user: &User, memberships: &[Membership], it_group: Option<GroupI
     dto::resolve_user_role(user.system_role, &roles, is_it)
 }
 
+/// Resolves the synthetic display role for a single user.
+pub async fn role_for_user(groups: &GroupService, user: &User) -> Result<UserRole, AppError> {
+    let memberships = groups.active_memberships_for_users(&[user.id]).await?;
+    let m = memberships.get(&user.id).map_or(&[][..], Vec::as_slice);
+    let it_group = groups.it_group_id().await?;
+    Ok(compute_role(user, m, it_group))
+}
+
 /// Fetches one user and projects a summary with its resolved display role,
 /// falling back to a placeholder for a dangling reference.
 pub async fn user_summary(
@@ -133,23 +141,19 @@ pub fn summary_from(map: &HashMap<UserId, UserSummaryDto>, id: UserId) -> UserSu
         .unwrap_or_else(|| dto::unknown_user_summary(id))
 }
 
-/// Resolves the synthetic display role for a single user.
-pub async fn role_for_user(groups: &GroupService, user: &User) -> Result<UserRole, AppError> {
-    let memberships = groups.active_memberships_for_users(&[user.id]).await?;
-    let m = memberships.get(&user.id).map_or(&[][..], Vec::as_slice);
-    let it_group = groups.it_group_id().await?;
-    Ok(compute_role(user, m, it_group))
-}
-
-/// Resolves the display role plus wire memberships for one user.
-pub async fn identity_for_user(
+/// Loads a deduplicated map of groups for a batch of ids with one batched fetch.
+pub async fn group_map(
     groups: &GroupService,
-    user: &User,
-) -> Result<(UserRole, Vec<UserMembershipDto>), AppError> {
-    let mut map = identity_map(groups, slice::from_ref(user)).await?;
-    Ok(map
-        .remove(&user.id)
-        .unwrap_or((UserRole::Member, Vec::new())))
+    ids: impl IntoIterator<Item = GroupId>,
+) -> Result<HashMap<GroupId, Group>, AppError> {
+    let unique: HashSet<GroupId> = ids.into_iter().collect();
+    let id_vec: Vec<GroupId> = unique.iter().copied().collect();
+    Ok(groups
+        .find_by_ids(&id_vec)
+        .await?
+        .into_iter()
+        .map(|g| (g.id, g))
+        .collect())
 }
 
 /// Batch identity resolution for `UserDto` carriers: display role + wire
@@ -182,6 +186,17 @@ pub async fn identity_map(
     Ok(map)
 }
 
+/// Resolves the display role plus wire memberships for one user.
+pub async fn identity_for_user(
+    groups: &GroupService,
+    user: &User,
+) -> Result<(UserRole, Vec<UserMembershipDto>), AppError> {
+    let mut map = identity_map(groups, slice::from_ref(user)).await?;
+    Ok(map
+        .remove(&user.id)
+        .unwrap_or((UserRole::Member, Vec::new())))
+}
+
 /// Fetches one group and projects a summary, with a dangling-ref fallback.
 pub async fn group_summary(
     groups: &GroupService,
@@ -191,21 +206,6 @@ pub async fn group_summary(
         Some(group) => dto::group_summary_dto(&group),
         None => dto::unknown_group_summary(id),
     })
-}
-
-/// Loads a deduplicated map of groups for a batch of ids with one batched fetch.
-pub async fn group_map(
-    groups: &GroupService,
-    ids: impl IntoIterator<Item = GroupId>,
-) -> Result<HashMap<GroupId, Group>, AppError> {
-    let unique: HashSet<GroupId> = ids.into_iter().collect();
-    let id_vec: Vec<GroupId> = unique.iter().copied().collect();
-    Ok(groups
-        .find_by_ids(&id_vec)
-        .await?
-        .into_iter()
-        .map(|g| (g.id, g))
-        .collect())
 }
 
 /// Group summary from a preloaded map, with the dangling-ref fallback.

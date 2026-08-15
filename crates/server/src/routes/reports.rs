@@ -15,7 +15,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use domain::{ids::UserId, model::Report, ports::file_storage::FileStorage};
+use domain::{ids::UserId, model::Report};
 use shared::dto::{
     ids as wire,
     report::{MonthlyReportDto, ReportSummaryDto, StaffMonthlyReportDto, YearlyReportDto},
@@ -28,19 +28,6 @@ use crate::{app::AppState, dto, error::AppError, extractors::auth_user::AuthUser
 const URL_TTL: Duration = Duration::from_hours(1);
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
-
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/reports", routing::get(list))
-        .route("/reports/monthly", routing::get(monthly_stats))
-        .route("/reports/yearly", routing::get(yearly_stats))
-        .route("/reports/monthly/generate", routing::post(generate_monthly))
-        .route("/reports/yearly/generate", routing::post(generate_yearly))
-        .route(
-            "/reports/staff/{user_id}/monthly",
-            routing::get(staff_monthly),
-        )
-}
 
 #[derive(Deserialize)]
 struct ListQuery {
@@ -62,6 +49,20 @@ struct YearlyQuery {
 struct StaffMonthlyQuery {
     year: i32,
     month: u8,
+}
+
+/// Mints a viewer-bound signed download URL for the report's stored PDF.
+async fn summary(
+    state: &AppState,
+    report: &Report,
+    viewer: UserId,
+) -> Result<ReportSummaryDto, AppError> {
+    let url = state
+        .storage
+        .presign_get(&report.storage_key, URL_TTL, viewer)
+        .await
+        .map_err(|e| AppError::Domain(application::Error::Storage(e)))?;
+    Ok(dto::report_summary_dto(report, url))
 }
 
 async fn list(
@@ -135,16 +136,15 @@ async fn generate_yearly(
     Ok(Json(summary(&state, &report, auth.user_id).await?))
 }
 
-/// Mints a viewer-bound signed download URL for the report's stored PDF.
-async fn summary(
-    state: &AppState,
-    report: &Report,
-    viewer: UserId,
-) -> Result<ReportSummaryDto, AppError> {
-    let url = state
-        .storage
-        .presign_get(&report.storage_key, URL_TTL, viewer)
-        .await
-        .map_err(|e| AppError::Domain(application::Error::Storage(e)))?;
-    Ok(dto::report_summary_dto(report, url))
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/reports", routing::get(list))
+        .route("/reports/monthly", routing::get(monthly_stats))
+        .route("/reports/yearly", routing::get(yearly_stats))
+        .route("/reports/monthly/generate", routing::post(generate_monthly))
+        .route("/reports/yearly/generate", routing::post(generate_yearly))
+        .route(
+            "/reports/staff/{user_id}/monthly",
+            routing::get(staff_monthly),
+        )
 }

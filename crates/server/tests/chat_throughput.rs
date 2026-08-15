@@ -43,7 +43,7 @@ use application::{
     Error, bootstrap,
     commands::chat::PostMessageCommand,
     events::EventBus,
-    permissions::Permissions,
+    permissions::{AccessProvisioner, Permissions},
     service::{ChatIngest, ChatIngestConfig, ChatService},
 };
 use domain::{
@@ -53,9 +53,12 @@ use domain::{
     ports::{
         authz_client::{AuthzClient, RelationTuple},
         file_storage::{FileStorage, StorageObject},
-        job_queue::JobQueue,
+        job_queue::{JobQueue, Queue},
     },
-    repository::{ChatAttachmentRepository, ChatRepository, GroupRepository, UserRepository},
+    repository::{
+        ChannelRepository, ChatAttachmentRepository, GroupRepository, MessageRepository,
+        UserRepository,
+    },
 };
 use infrastructure::{
     postgres::{self, PgGroupRepo, PgUserRepo},
@@ -111,7 +114,7 @@ async fn chat_throughput_and_no_loss() {
     );
 
     let posted_ids = unique_ids(&posted);
-    assert_persisted(&h.chats, h.channel_id, &posted_ids).await;
+    assert_persisted(&h.messages, h.channel_id, &posted_ids).await;
     assert_fanned_out(collector, &posted_ids).await;
 }
 
@@ -125,7 +128,7 @@ async fn chat_ingest_throughput_and_no_loss() {
     // Write-behind buffer in front of the same ChatService, with its drain loop.
     let (ingest, rx) = ChatIngest::new(
         h.chat.clone(),
-        h.chats.clone(),
+        h.messages.clone(),
         h.events.clone(),
         None,
         ChatIngestConfig::default(),
@@ -177,14 +180,14 @@ async fn chat_ingest_throughput_and_no_loss() {
     );
 
     let posted_ids = unique_ids(&posted);
-    assert_persisted(&h.chats, h.channel_id, &posted_ids).await;
+    assert_persisted(&h.messages, h.channel_id, &posted_ids).await;
     assert_fanned_out(collector, &posted_ids).await;
 }
 
 /// Real backends + a seeded HR actor and the general channel, shared by both
 /// throughput tests.
 struct Harness {
-    chats: Arc<dyn ChatRepository>,
+    messages: Arc<dyn MessageRepository>,
     chat: Arc<ChatService>,
     events: Arc<EventBus>,
     actor: UserId,
@@ -219,24 +222,28 @@ async fn setup() -> Harness {
 
     let users: Arc<dyn UserRepository> = Arc::new(PgUserRepo::new(pool.clone()));
     let groups: Arc<dyn GroupRepository> = Arc::new(PgGroupRepo::new(pool.clone()));
-    let chats: Arc<dyn ChatRepository> = Arc::new(
+    let chat_repo = Arc::new(
         ScyllaChatRepo::new(session)
             .await
             .expect("scylla chat repo"),
     );
+    let channels: Arc<dyn ChannelRepository> = chat_repo.clone();
+    let messages: Arc<dyn MessageRepository> = chat_repo;
 
     // Post path makes zero authz-client calls (general post = require_hr, a role
     // check), so a no-op authz client is faithful here.
     let authz: Arc<dyn AuthzClient> = Arc::new(NoopAuthz);
+    let access = Arc::new(AccessProvisioner::new(groups.clone(), authz.clone()));
     let perms = Arc::new(Permissions::new(users.clone(), groups.clone(), authz));
 
     let jobs: Arc<dyn JobQueue> = Arc::new(NoopJobs);
-    let events = Arc::new(EventBus::new(publisher, jobs.clone(), jobs));
+    let events = Arc::new(EventBus::new(publisher, jobs));
 
     let attachments: Arc<dyn ChatAttachmentRepository> = Arc::new(NoopChatAttachments);
     let storage: Arc<dyn FileStorage> = Arc::new(NoopStorage);
     let chat = Arc::new(ChatService::new(
-        chats.clone(),
+        channels.clone(),
+        messages.clone(),
         users.clone(),
         attachments,
         storage,
@@ -260,14 +267,15 @@ async fn setup() -> Harness {
         // Active users must carry a first-login time (chk_users_status_first_login_consistency).
         first_logged_in_at: Some(now),
         deactivated_at: None,
+        version: 0,
         created_at: now,
         updated_at: now,
     };
-    users.save(&user).await.expect("seed hr user");
-    bootstrap::seed_company(chats.as_ref(), perms.as_ref())
+    users.save(&user, &[]).await.expect("seed hr user");
+    bootstrap::seed_company(channels.as_ref(), access.as_ref())
         .await
         .expect("seed company / general channel");
-    let channel_id = chats
+    let channel_id = channels
         .find_general_channel()
         .await
         .expect("find general channel")
@@ -275,7 +283,7 @@ async fn setup() -> Harness {
         .id();
 
     Harness {
-        chats,
+        messages,
         chat,
         events,
         actor,
@@ -326,7 +334,7 @@ fn unique_ids(posted: &[MessageId]) -> HashSet<Uuid> {
 /// No-loss in Scylla: page the channel newest-first, collecting our ids until all
 /// are found or the pages run out.
 async fn assert_persisted(
-    chats: &Arc<dyn ChatRepository>,
+    messages: &Arc<dyn MessageRepository>,
     channel_id: ChannelId,
     posted_ids: &HashSet<Uuid>,
 ) {
@@ -334,7 +342,7 @@ async fn assert_persisted(
     let mut before: Option<MessageId> = None;
     let max_pages = TOTAL_MESSAGES / READBACK_PAGE as usize + 50;
     for _ in 0..max_pages {
-        let batch = chats
+        let batch = messages
             .list_messages(channel_id, before, READBACK_PAGE)
             .await
             .expect("list_messages");
@@ -442,7 +450,7 @@ impl AuthzClient for NoopAuthz {
 struct NoopJobs;
 #[async_trait]
 impl JobQueue for NoopJobs {
-    async fn enqueue(&self, _: &str, _: &[u8]) -> Result<(), JobError> {
+    async fn enqueue(&self, _: Queue, _: &[u8]) -> Result<(), JobError> {
         Ok(())
     }
 }

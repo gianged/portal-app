@@ -5,8 +5,7 @@ use domain::model::{
     ServiceAccountStatus, SystemRole, TicketCategory, TicketPriority, TicketStatus, UserStatus,
 };
 
-// Mirrors a domain enum onto its Postgres type: the sqlx::Type enum plus the
-// identity From impls in both directions.
+// domain enum -> Postgres type: sqlx::Type enum plus identity From impls both ways
 macro_rules! sql_enum {
     ($sql:ident, $domain:ident, $type_name:literal, { $($variant:ident),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, sqlx::Type)]
@@ -193,7 +192,7 @@ sql_enum!(SqlReportScope, ReportScope, "reporting.report_scope", {
     Staff,
 });
 
-// Write-only: `kind` is never read back (the JSONB `payload` carries the tag), so no reverse `From` impl by design.
+// write-only: JSONB `payload` carries the tag, so no reverse `From` impl
 #[derive(Debug, Clone, Copy, sqlx::Type)]
 #[sqlx(
     type_name = "notification.notification_kind",

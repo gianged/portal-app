@@ -11,10 +11,7 @@
 use std::{
     collections::{HashMap, HashSet},
     env, future,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -24,15 +21,16 @@ use uuid::Uuid;
 
 use application::{
     events::EventBus,
-    permissions::Permissions,
+    permissions::{AccessProvisioner, Permissions},
     repair::Repair,
     resilience::HealthRegistry,
     service::{
         AnnouncementService, AuditService, ChatIngest, ChatIngestConfig, ChatService,
         CommentService, DailyReportService, DayOffService, ExtReadService, FlexHoursService,
         GroupService, HolidayService, LeaveBalanceService, NotificationService, OvertimeService,
-        PolicyProvider, PolicyService, ProjectService, ReadPlaneService, ReportService,
-        RequestService, ServiceAccountService, TicketService, UserService,
+        PolicyProvider, PolicyService, ProjectService, ReadPlaneService, ReportArchivist,
+        ReportAssembler, ReportService, RequestService, ServiceAccountService, TicketService,
+        UserService,
     },
 };
 use domain::{
@@ -59,19 +57,21 @@ use domain::{
         authz_client::{AuthzClient, RelationTuple},
         event_publisher::EventPublisher,
         event_subscriber::{EventSubscriber, Subscription},
-        job_queue::JobQueue,
+        file_storage::FileStorage,
+        job_queue::{JobQueue, Queue},
         presence::Presence,
         rate_limit::RateLimit,
         report_renderer::ReportRenderer,
+        signed_url::SignedUrlVerifier,
         token_revocation::TokenRevocation,
     },
     repository::{
-        AuditRepository, ChatAttachmentRepository, ChatRepository, CommentRepository,
-        DailyReportRepository, DayOffRepository, FlexHoursRepository, GroupRepository,
-        HolidayRepository, LeaveBalanceRepository, NotificationRepository, OutboxRecord,
-        OvertimeRepository, PolicyRepository, ProjectRepository, ReportArchiveRepository,
-        ReportStatsRepository, RequestRepository, ServiceAccountRepository, TicketRepository,
-        UserRepository,
+        AnnouncementRepository, AuditRepository, ChannelRepository, ChatAttachmentRepository,
+        CommentRepository, DailyReportRepository, DayOffRepository, FlexHoursRepository,
+        GroupRepository, HolidayRepository, LeaveBalanceRepository, MessageRepository,
+        NotificationRepository, OutboxRecord, OvertimeRepository, PolicyRepository,
+        ProjectRepository, ReportArchiveRepository, ReportStatsRepository, RequestRepository,
+        ServiceAccountRepository, TicketRepository, UserRepository,
     },
 };
 use infrastructure::{local_storage::LocalStorage, signed_url::SignedUrl};
@@ -129,7 +129,13 @@ impl UserRepository for FakeUsers {
     ) -> Result<Vec<User>, RepositoryError> {
         Ok(Vec::new())
     }
-    async fn save(&self, _user: &User, _outbox: &[OutboxRecord]) -> Result<(), RepositoryError> {
+    async fn save(&self, user: &User, _outbox: &[OutboxRecord]) -> Result<(), RepositoryError> {
+        let mut v = self.users.lock().unwrap();
+        if let Some(existing) = v.iter_mut().find(|u| u.id == user.id) {
+            *existing = user.clone();
+        } else {
+            v.push(user.clone());
+        }
         Ok(())
     }
     async fn list_avatar_keys(&self) -> Result<Vec<String>, RepositoryError> {
@@ -169,7 +175,15 @@ impl GroupRepository for FakeGroups {
             .collect())
     }
     async fn list_all(&self) -> Result<Vec<Group>, RepositoryError> {
-        Ok(self.groups.lock().unwrap().clone())
+        // Mirrors the Postgres repo: archived groups are hidden.
+        Ok(self
+            .groups
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|g| g.archived_at.is_none())
+            .cloned()
+            .collect())
     }
     async fn find_it_group(&self) -> Result<Option<Group>, RepositoryError> {
         Ok(self.it_group.lock().unwrap().clone())
@@ -419,7 +433,7 @@ impl TicketRepository for FakeTickets {
 struct FakeChats;
 
 #[async_trait]
-impl ChatRepository for FakeChats {
+impl ChannelRepository for FakeChats {
     async fn find_channel(&self, _id: ChannelId) -> Result<Option<Channel>, RepositoryError> {
         Ok(None)
     }
@@ -468,6 +482,10 @@ impl ChatRepository for FakeChats {
     ) -> Result<(), RepositoryError> {
         Ok(())
     }
+}
+
+#[async_trait]
+impl MessageRepository for FakeChats {
     async fn list_messages(
         &self,
         _channel_id: ChannelId,
@@ -486,6 +504,10 @@ impl ChatRepository for FakeChats {
     async fn save_message(&self, _message: &Message) -> Result<(), RepositoryError> {
         Ok(())
     }
+}
+
+#[async_trait]
+impl AnnouncementRepository for FakeChats {
     async fn find_announcement(
         &self,
         _channel_id: ChannelId,
@@ -740,7 +762,7 @@ struct FakeJobs;
 
 #[async_trait]
 impl JobQueue for FakeJobs {
-    async fn enqueue(&self, _queue: &str, _payload: &[u8]) -> Result<(), JobError> {
+    async fn enqueue(&self, _queue: Queue, _payload: &[u8]) -> Result<(), JobError> {
         Ok(())
     }
 }
@@ -757,18 +779,20 @@ impl Presence for FakePresence {
     }
 }
 
-/// Returns a monotonically increasing count (1, 2, 3, …) regardless of bucket, so
-/// the rate-limit middleware trips deterministically once the count passes the
-/// configured ceiling.
+/// Counts per bucket key, so the middleware trips deterministically once one
+/// bucket passes the configured ceiling and a bucket-key regression fails.
 #[derive(Default)]
 struct FakeRateLimit {
-    count: AtomicU64,
+    counts: Mutex<HashMap<String, u64>>,
 }
 
 #[async_trait]
 impl RateLimit for FakeRateLimit {
-    async fn incr(&self, _bucket: &str) -> Result<u64, RateLimitError> {
-        Ok(self.count.fetch_add(1, Ordering::SeqCst) + 1)
+    async fn incr(&self, bucket: &str) -> Result<u64, RateLimitError> {
+        let mut counts = self.counts.lock().unwrap();
+        let n = counts.entry(bucket.to_owned()).or_insert(0);
+        *n += 1;
+        Ok(*n)
     }
 }
 
@@ -1216,17 +1240,19 @@ pub fn test_app(rate_limits: RateLimits) -> TestApp {
     let requests = Arc::new(FakeRequests);
 
     let authz = Arc::new(FakeAuthz);
+    let access = Arc::new(AccessProvisioner::new(groups.clone(), authz.clone()));
     let perms = Arc::new(Permissions::new(users.clone(), groups.clone(), authz));
     let events = Arc::new(EventBus::new(Arc::new(FakePublisher), Arc::new(FakeJobs)));
     let repair = Arc::new(Repair::new(Arc::new(FakeJobs)));
 
     let publisher: Arc<dyn EventPublisher> = Arc::new(FakePublisher);
     let realtime = Realtime::new(publisher, Arc::new(FakeSubscriber));
-    let signed_url = Arc::new(SignedUrl::new(b"test-secret"));
-    let storage = Arc::new(LocalStorage::new(
+    let signer = Arc::new(SignedUrl::new(b"test-secret"));
+    let signed_url: Arc<dyn SignedUrlVerifier> = signer.clone();
+    let storage: Arc<dyn FileStorage> = Arc::new(LocalStorage::new(
         env::temp_dir().join("portal-test-uploads"),
         "/files",
-        signed_url.clone(),
+        signer,
     ));
     let audit_repo: Arc<dyn AuditRepository> = Arc::new(FakeAudit);
     let audit_service = Arc::new(AuditService::new(audit_repo, perms.clone()));
@@ -1237,6 +1263,7 @@ pub fn test_app(rate_limits: RateLimits) -> TestApp {
     // Chat service + its ingest buffer. The drain loop is not spawned here: no
     // harness test drives the WS enqueue path, so the buffer only needs to exist.
     let chat = Arc::new(ChatService::new(
+        chats.clone(),
         chats.clone(),
         users.clone(),
         Arc::new(FakeChatAttachments),
@@ -1307,14 +1334,22 @@ pub fn test_app(rate_limits: RateLimits) -> TestApp {
     ));
 
     // Hoisted: shared by the report routes and the ext read service.
-    let report_service = Arc::new(ReportService::new(
+    let report_assembler = Arc::new(ReportAssembler::new(
         Arc::new(FakeReportStats),
+        leave_service.clone(),
+        flex_service.clone(),
+    ));
+    let report_archivist = Arc::new(ReportArchivist::new(
         Arc::new(FakeReportArchive),
         Arc::new(FakeRenderer),
         storage.clone(),
         users.clone(),
-        leave_service.clone(),
-        flex_service.clone(),
+        report_assembler.clone(),
+    ));
+    let report_service = Arc::new(ReportService::new(
+        report_assembler,
+        report_archivist,
+        users.clone(),
         perms.clone(),
     ));
 
@@ -1325,6 +1360,7 @@ pub fn test_app(rate_limits: RateLimits) -> TestApp {
             requests.clone(),
             chats.clone(),
             perms.clone(),
+            access.clone(),
             events.clone(),
             repair.clone(),
             revocation.clone(),
@@ -1334,6 +1370,7 @@ pub fn test_app(rate_limits: RateLimits) -> TestApp {
             projects.clone(),
             chats.clone(),
             perms.clone(),
+            access.clone(),
             events.clone(),
             repair.clone(),
         )),
@@ -1341,6 +1378,7 @@ pub fn test_app(rate_limits: RateLimits) -> TestApp {
             projects.clone(),
             requests.clone(),
             perms.clone(),
+            access.clone(),
             events.clone(),
             repair.clone(),
         )),
@@ -1348,6 +1386,7 @@ pub fn test_app(rate_limits: RateLimits) -> TestApp {
         ticket: Arc::new(TicketService::new(
             Arc::new(FakeTickets),
             perms.clone(),
+            access.clone(),
             events.clone(),
             repair.clone(),
         )),
@@ -1362,6 +1401,8 @@ pub fn test_app(rate_limits: RateLimits) -> TestApp {
         )),
         announcement: Arc::new(AnnouncementService::new(
             Arc::new(FakeChats),
+            Arc::new(FakeChats),
+            Arc::new(FakeChats),
             perms.clone(),
             events.clone(),
         )),
@@ -1373,6 +1414,7 @@ pub fn test_app(rate_limits: RateLimits) -> TestApp {
         service_accounts: Arc::new(ServiceAccountService::new(
             Arc::new(FakeServiceAccounts),
             perms.clone(),
+            access.clone(),
         )),
         ext_read: Arc::new(ExtReadService::new(
             Arc::new(ReadPlaneService::new(

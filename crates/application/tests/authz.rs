@@ -12,8 +12,8 @@ mod support;
 use std::sync::Arc;
 
 use application::{
-    ChatService, Error, GroupService, LeaveBalanceService, Permissions, PolicyProvider,
-    ProjectService, TicketService,
+    AccessProvisioner, ChatService, Error, GroupService, LeaveBalanceService, Permissions,
+    PolicyProvider, ProjectService, TicketService,
     commands::{
         group::{AddMembershipCommand, CreateGroupCommand},
         project::CreateProjectCommand,
@@ -54,11 +54,13 @@ async fn create_project_writes_owner_group_and_company_tuples() {
         .push(membership(owner.id, leader.id, GroupRole::Leader));
 
     let authz = Arc::new(FakeAuthz::default());
+    let access = Arc::new(AccessProvisioner::new(groups.clone(), authz.clone()));
     let perms = Arc::new(Permissions::new(users, groups, authz.clone()));
     let svc = ProjectService::new(
         Arc::new(FakeProjects::default()),
         Arc::new(FakeRequests),
         perms,
+        access,
         events(),
         repair(),
     );
@@ -103,8 +105,15 @@ async fn raise_ticket_writes_requester_it_group_and_company() {
     *groups.it_group.lock().unwrap() = Some(it.clone());
 
     let authz = Arc::new(FakeAuthz::default());
+    let access = Arc::new(AccessProvisioner::new(groups.clone(), authz.clone()));
     let perms = Arc::new(Permissions::new(users, groups, authz.clone()));
-    let svc = TicketService::new(Arc::new(FakeTickets::default()), perms, events(), repair());
+    let svc = TicketService::new(
+        Arc::new(FakeTickets::default()),
+        perms,
+        access,
+        events(),
+        repair(),
+    );
 
     let ticket = svc
         .raise(
@@ -146,6 +155,10 @@ async fn create_group_writes_group_and_channel_company_tuples() {
     let users = Arc::new(FakeUsers::default());
     users.users.lock().unwrap().push(hr.clone());
     let authz = Arc::new(FakeAuthz::default());
+    let access = Arc::new(AccessProvisioner::new(
+        Arc::new(FakeGroups::default()),
+        authz.clone(),
+    ));
     let perms = Arc::new(Permissions::new(
         users,
         Arc::new(FakeGroups::default()),
@@ -156,6 +169,7 @@ async fn create_group_writes_group_and_channel_company_tuples() {
         Arc::new(FakeProjects::default()),
         Arc::new(FakeChats::default()),
         perms,
+        access,
         events(),
         repair(),
     );
@@ -205,6 +219,10 @@ async fn add_member_writes_direct_member_not_computed_member() {
     let perm_users = Arc::new(FakeUsers::default());
     perm_users.users.lock().unwrap().push(hr.clone());
     let authz = Arc::new(FakeAuthz::default());
+    let access = Arc::new(AccessProvisioner::new(
+        Arc::new(FakeGroups::default()),
+        authz.clone(),
+    ));
     let perms = Arc::new(Permissions::new(
         perm_users,
         Arc::new(FakeGroups::default()),
@@ -219,6 +237,7 @@ async fn add_member_writes_direct_member_not_computed_member() {
         Arc::new(FakeProjects::default()),
         Arc::new(FakeChats::default()),
         perms,
+        access,
         events(),
         repair(),
     );
@@ -293,12 +312,14 @@ async fn invariant_group_has_one_leader() {
     ));
 
     let authz = Arc::new(FakeAuthz::default());
+    let access = Arc::new(AccessProvisioner::new(groups.clone(), authz.clone()));
     let perms = Arc::new(Permissions::new(users, groups.clone(), authz));
     let svc = GroupService::new(
         groups,
         Arc::new(FakeProjects::default()),
         Arc::new(FakeChats::default()),
         perms,
+        access,
         events(),
         repair(),
     );
@@ -338,12 +359,14 @@ async fn invariant_one_membership_per_user_per_group() {
         .push(membership(g.id, member.id, GroupRole::Member));
 
     let authz = Arc::new(FakeAuthz::default());
+    let access = Arc::new(AccessProvisioner::new(groups.clone(), authz.clone()));
     let perms = Arc::new(Permissions::new(users, groups.clone(), authz));
     let svc = GroupService::new(
         groups,
         Arc::new(FakeProjects::default()),
         Arc::new(FakeChats::default()),
         perms,
+        access,
         events(),
         repair(),
     );
@@ -383,8 +406,10 @@ async fn invariant_direct_messages_write_no_authz_tuples() {
         Arc::new(FakeGroups::default()),
         authz.clone(),
     ));
+    let chats = Arc::new(FakeChats::default());
     let svc = ChatService::new(
-        Arc::new(FakeChats::default()),
+        chats.clone(),
+        chats,
         users,
         Arc::new(FakeChatAttachments),
         Arc::new(FakeStorage),
@@ -419,8 +444,10 @@ async fn direct_message_validation() {
         Arc::new(FakeGroups::default()),
         authz,
     ));
+    let chats = Arc::new(FakeChats::default());
     let svc = ChatService::new(
-        Arc::new(FakeChats::default()),
+        chats.clone(),
+        chats,
         users,
         Arc::new(FakeChatAttachments),
         Arc::new(FakeStorage),
@@ -457,6 +484,10 @@ async fn invariant_ticket_reopen_window() {
     let users = Arc::new(FakeUsers::default());
     users.users.lock().unwrap().push(requester.clone());
     let authz = Arc::new(FakeAuthz::default());
+    let access = Arc::new(AccessProvisioner::new(
+        Arc::new(FakeGroups::default()),
+        authz.clone(),
+    ));
     let perms = Arc::new(Permissions::new(
         users,
         Arc::new(FakeGroups::default()),
@@ -470,7 +501,7 @@ async fn invariant_ticket_reopen_window() {
     let ticket_id = t.id;
     tickets.tickets.lock().unwrap().push(t);
 
-    let svc = TicketService::new(tickets.clone(), perms, events(), repair());
+    let svc = TicketService::new(tickets.clone(), perms, access, events(), repair());
     let reopened = svc
         .reopen(requester.id, ticket_id)
         .await

@@ -25,6 +25,8 @@ pub struct Project {
     pub updated_at: OffsetDateTime,
 }
 
+/// Lifecycle of a project. `Planning -> Active`, then `Active <-> OnHold`;
+/// `Active -> Completed` is terminal. Any non-terminal state may be cancelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectStatus {
@@ -46,6 +48,7 @@ impl ProjectStatus {
         }
     }
 
+    /// Legal from `Planning` only.
     pub const fn try_activate(self) -> Result<Self, TransitionError> {
         match self {
             Self::Planning => Ok(Self::Active),
@@ -55,6 +58,7 @@ impl ProjectStatus {
         }
     }
 
+    /// Legal from `Active` only.
     pub const fn try_hold(self) -> Result<Self, TransitionError> {
         match self {
             Self::Active => Ok(Self::OnHold),
@@ -64,6 +68,7 @@ impl ProjectStatus {
         }
     }
 
+    /// Legal from `OnHold` only; the inverse of [`Self::try_hold`].
     pub const fn try_resume(self) -> Result<Self, TransitionError> {
         match self {
             Self::OnHold => Ok(Self::Active),
@@ -73,6 +78,8 @@ impl ProjectStatus {
         }
     }
 
+    /// Legal from `Active` only, so an on-hold project resumes before it can
+    /// complete. Terminal.
     pub const fn try_complete(self) -> Result<Self, TransitionError> {
         match self {
             Self::Active => Ok(Self::Completed),
@@ -82,6 +89,7 @@ impl ProjectStatus {
         }
     }
 
+    /// Legal from any non-terminal state. Terminal.
     pub const fn try_cancel(self) -> Result<Self, TransitionError> {
         match self {
             Self::Planning | Self::Active | Self::OnHold => Ok(Self::Cancelled),
@@ -111,6 +119,7 @@ impl Project {
         Ok(())
     }
 
+    /// Stamps `completed_at`, which stays set for the project's lifetime.
     pub fn complete(&mut self, now: OffsetDateTime) -> Result<(), TransitionError> {
         self.status = self.status.try_complete()?;
         self.completed_at = Some(now);
@@ -142,6 +151,8 @@ pub struct ProjectCollaborator {
     pub updated_at: OffsetDateTime,
 }
 
+/// A pending offer for a group to collaborate on a project. Accepting is what
+/// creates the [`ProjectCollaborator`] row and its authz tuple.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectInvite {
     pub id: ProjectInviteId,
@@ -155,6 +166,8 @@ pub struct ProjectInvite {
     pub updated_at: OffsetDateTime,
 }
 
+/// Lifecycle of a collaboration invite. `Pending` is the only non-terminal
+/// state: the invited group accepts or declines, the inviter revokes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectInviteStatus {
@@ -174,6 +187,7 @@ impl ProjectInviteStatus {
         }
     }
 
+    /// Legal from `Pending` only. Terminal.
     pub const fn try_accept(self) -> Result<Self, TransitionError> {
         match self {
             Self::Pending => Ok(Self::Accepted),
@@ -183,6 +197,7 @@ impl ProjectInviteStatus {
         }
     }
 
+    /// Legal from `Pending` only. Terminal.
     pub const fn try_decline(self) -> Result<Self, TransitionError> {
         match self {
             Self::Pending => Ok(Self::Declined),
@@ -192,6 +207,7 @@ impl ProjectInviteStatus {
         }
     }
 
+    /// Legal from `Pending` only; the inviter withdrawing. Terminal.
     pub const fn try_revoke(self) -> Result<Self, TransitionError> {
         match self {
             Self::Pending => Ok(Self::Revoked),

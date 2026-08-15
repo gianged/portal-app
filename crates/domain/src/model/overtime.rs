@@ -50,6 +50,7 @@ impl OvertimeStatus {
         }
     }
 
+    /// Legal at either approval stage. Terminal.
     pub const fn try_reject(self) -> Result<Self, TransitionError> {
         match self {
             Self::Pending | Self::LeaderApproved => Ok(Self::Rejected),
@@ -59,6 +60,7 @@ impl OvertimeStatus {
         }
     }
 
+    /// Requester withdrawing; legal until HR final-approves.
     pub const fn try_cancel(self) -> Result<Self, TransitionError> {
         match self {
             Self::Pending | Self::LeaderApproved => Ok(Self::Cancelled),

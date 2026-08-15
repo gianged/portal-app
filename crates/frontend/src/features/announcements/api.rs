@@ -15,10 +15,13 @@ pub async fn list(channel: ChannelId) -> Result<Vec<AnnouncementDto>, FrontendEr
     client::get_json(&format!("/announcements{q}")).await
 }
 
+/// Post an announcement; a group channel requires its leader or sub-leader,
+/// the general channel requires HR, and direct channels are rejected.
 pub async fn post(req: &PostAnnouncementRequest) -> Result<AnnouncementDto, FrontendError> {
     client::post_json("/announcements", req).await
 }
 
+/// Edit an announcement; author only, within the 15-minute edit grace period.
 pub async fn edit(
     channel: ChannelId,
     announcement: MessageId,
@@ -31,6 +34,7 @@ pub async fn edit(
     .await
 }
 
+/// Delete an announcement: author within the grace period, or HR at any time.
 pub async fn delete(channel: ChannelId, announcement: MessageId) -> Result<(), FrontendError> {
     client::del(&format!("/announcements/{}/{}", channel.0, announcement.0)).await
 }

@@ -21,12 +21,13 @@ use domain::{
     error::RepositoryError,
     ids::{ChannelId, GroupId, MessageId, UserId},
     model::{Announcement, Channel, ChannelKind, ChannelMembership, Message},
-    repository::ChatRepository,
+    repository::{AnnouncementRepository, ChannelRepository, MessageRepository},
 };
 
 use crate::scylla::mappers::{self, AnnouncementRow, ChannelMembershipRow, ChannelRow, MessageRow};
 
-/// Prepared statements held for the repository's lifetime; prepared once at startup to avoid per-call round-trips.
+/// Prepared statements held for the repository's lifetime; prepared once at
+/// startup to avoid per-call round-trips.
 struct Statements {
     // Partition: id - single-row channel lookup.
     find_channel: PreparedStatement,
@@ -48,8 +49,7 @@ struct Statements {
     // Partition: user_id - list a user's joined channels with read marker.
     list_channels_for_user: PreparedStatement,
     update_last_read: PreparedStatement,
-    // Partition: (channel_id, bucket yyyymm), clustering: message_id DESC -
-    // reverse-chrono; history reads walk buckets backwards from the cursor.
+    // Partition: (channel_id, bucket yyyymm), clustering: message_id DESC - reverse-chrono.
     list_messages_latest: PreparedStatement,
     list_messages_before: PreparedStatement,
     find_message: PreparedStatement,
@@ -65,6 +65,16 @@ struct Statements {
 const CHANNEL_COLS: &str = "id, kind, name, group_id, user_a_id, user_b_id, created_at";
 const MESSAGE_COLS: &str = "message_id, sender_user_id, body, mentions, attachment_keys, is_announcement, edited_at, deleted_at";
 const ANNOUNCEMENT_COLS: &str = "message_id, sender_user_id, body, edited_at";
+
+async fn prepare(
+    session: &Session,
+    query: impl Into<String>,
+) -> Result<PreparedStatement, RepositoryError> {
+    session
+        .prepare(query.into())
+        .await
+        .map_err(|e| RepositoryError::Backend(e.to_string()))
+}
 
 /// Scylla-backed implementation of `ChatRepository`.
 pub struct ScyllaChatRepo {
@@ -131,8 +141,7 @@ impl ScyllaChatRepo {
                 "SELECT channel_id FROM portal_chat.singleton_channel WHERE scope = 'general'",
             )
             .await?,
-            // last_read_at is omitted: binding NULL would write a tombstone and
-            // wipe an existing member's read marker on re-subscribe.
+            // last_read_at omitted: NULL bind would tombstone an existing read marker
             insert_channel_by_user: prepare(
                 &session,
                 "INSERT INTO portal_chat.channels_by_user \
@@ -228,18 +237,13 @@ impl ScyllaChatRepo {
     }
 }
 
-async fn prepare(
-    session: &Session,
-    query: impl Into<String>,
-) -> Result<PreparedStatement, RepositoryError> {
-    session
-        .prepare(query.into())
-        .await
-        .map_err(|e| RepositoryError::Backend(e.to_string()))
-}
-
 fn backend<E: Display>(e: E) -> RepositoryError {
     RepositoryError::Backend(e.to_string())
+}
+
+/// The yyyymm bucket containing `at`.
+fn bucket_at(at: OffsetDateTime) -> i32 {
+    at.year() * 100 + i32::from(u8::from(at.month()))
 }
 
 /// Partition bucket (yyyymm, UTC) of a message id's embedded `UUIDv7` timestamp.
@@ -251,11 +255,6 @@ fn bucket_of(message_id: Uuid) -> i32 {
     bucket_at(OffsetDateTime::from_unix_timestamp(secs).unwrap_or(OffsetDateTime::UNIX_EPOCH))
 }
 
-/// The yyyymm bucket containing `at`.
-fn bucket_at(at: OffsetDateTime) -> i32 {
-    at.year() * 100 + i32::from(u8::from(at.month()))
-}
-
 /// The bucket immediately before `bucket` (month arithmetic).
 const fn previous_bucket(bucket: i32) -> i32 {
     if bucket % 100 == 1 {
@@ -265,13 +264,13 @@ const fn previous_bucket(bucket: i32) -> i32 {
     }
 }
 
-// Single-partition UNLOGGED batch insert for one (channel, bucket) chunk; a free fn so the future has a concrete type the stream combinators accept.
+// free fn: stream combinators need a concrete future type
 async fn write_message_batch(
     session: &Session,
     stmt: &PreparedStatement,
     chunk: Vec<&Message>,
 ) -> Result<(), RepositoryError> {
-    // Unlogged: a single-partition batch is already atomic, so a logged batch's batchlog round-trip would be pure write-amplification.
+    // unlogged: single-partition batch already atomic; batchlog would be write amplification
     let mut batch = Batch::new(BatchType::Unlogged);
     let mut values = Vec::with_capacity(chunk.len());
     for message in &chunk {
@@ -298,7 +297,7 @@ async fn write_message_batch(
 }
 
 #[async_trait]
-impl ChatRepository for ScyllaChatRepo {
+impl ChannelRepository for ScyllaChatRepo {
     #[tracing::instrument(skip_all, fields(id = ?id))]
     async fn find_channel(&self, id: ChannelId) -> Result<Option<Channel>, RepositoryError> {
         let result = self
@@ -362,7 +361,7 @@ impl ChatRepository for ScyllaChatRepo {
                     .map_err(backend)?;
             }
             Channel::Direct(c) => {
-                // Logged batch keeps the lookup table and per-user index consistent with the canonical row; direct channels seed both participants here.
+                // logged batch: lookup table and per-user index must land with the canonical row
                 let mut batch = Batch::default();
                 batch.append_statement(self.stmts.insert_direct_channel.clone());
                 batch.append_statement(self.stmts.insert_direct_channel_lookup.clone());
@@ -481,7 +480,10 @@ impl ChatRepository for ScyllaChatRepo {
             .map_err(backend)?;
         Ok(())
     }
+}
 
+#[async_trait]
+impl MessageRepository for ScyllaChatRepo {
     /// Walks monthly buckets backwards from the cursor (or now) until the page
     /// fills or the channel-creation bucket is reached. Sparse months cost one
     /// empty point query each; bounded by the channel's age.
@@ -587,7 +589,7 @@ impl ChatRepository for ScyllaChatRepo {
 
     #[tracing::instrument(skip_all)]
     async fn save_messages(&self, messages: &[Message]) -> Result<(), RepositoryError> {
-        // Scylla batches are only efficient within one partition, so group by channel_id then chunk under the per-batch statement limit.
+        // batches only efficient within one partition, hence group by channel_id then chunk
         const MAX_BATCH_STATEMENTS: usize = 100;
         const MAX_CONCURRENT_BATCHES: usize = 16;
 
@@ -619,7 +621,10 @@ impl ChatRepository for ScyllaChatRepo {
             .try_for_each(|()| async { Ok(()) })
             .await
     }
+}
 
+#[async_trait]
+impl AnnouncementRepository for ScyllaChatRepo {
     #[tracing::instrument(skip_all, fields(channel_id = ?channel_id, message_id = ?message_id))]
     async fn find_announcement(
         &self,
@@ -667,8 +672,7 @@ impl ChatRepository for ScyllaChatRepo {
         announcement: &Announcement,
         message: &Message,
     ) -> Result<(), RepositoryError> {
-        // Logged batch: the rail row and the timeline copy span two tables and
-        // must land together; announcement volume is low, batchlog cost is fine.
+        // logged batch: rail row and timeline copy span two tables, must land together
         let mut batch = Batch::default();
         batch.append_statement(self.stmts.save_message.clone());
         batch.append_statement(self.stmts.save_announcement.clone());
@@ -709,7 +713,7 @@ impl ChatRepository for ScyllaChatRepo {
         channel_id: ChannelId,
         message_id: MessageId,
     ) -> Result<(), RepositoryError> {
-        // Hard-delete from both the announcement rail and the underlying message log; batch keeps the two tables consistent.
+        // batch: rail row and message log must drop together
         let mut batch = Batch::default();
         batch.append_statement(self.stmts.delete_announcement_row.clone());
         batch.append_statement(self.stmts.delete_announcement_message.clone());

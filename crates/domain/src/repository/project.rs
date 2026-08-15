@@ -7,6 +7,7 @@ use crate::{
     repository::OutboxRecord,
 };
 
+/// Projects, their collaborator groups, and the invites that create them.
 #[async_trait]
 pub trait ProjectRepository: Send + Sync {
     async fn find_by_id(&self, id: ProjectId) -> Result<Option<Project>, RepositoryError>;
@@ -49,8 +50,6 @@ pub trait ProjectRepository: Send + Sync {
         collaborator: &ProjectCollaborator,
     ) -> Result<(), RepositoryError>;
 
-    /// `outbox` rows commit in the same transaction as the entity write, so an
-    /// audited event cannot be lost between commit and projection.
     async fn delete_collaborator(
         &self,
         id: ProjectCollaboratorId,
@@ -72,8 +71,6 @@ pub trait ProjectRepository: Send + Sync {
         project_id: ProjectId,
     ) -> Result<Vec<ProjectInvite>, RepositoryError>;
 
-    /// `outbox` rows commit in the same transaction as the entity write, so an
-    /// audited event cannot be lost between commit and projection.
     async fn save_invite(
         &self,
         invite: &ProjectInvite,

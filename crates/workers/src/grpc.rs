@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 
 use apalis_redis::RedisStorage;
 
-use domain::ports::job_queue::{QUEUE_EMAILS, QUEUE_NOTIFICATIONS, QUEUE_REPAIR};
+use domain::ports::job_queue::Queue;
 use infrastructure::jobs::{EmailEnvelope, Envelope, NotificationEnvelope, RepairEnvelope};
 use proto::{
     auth::RequireToken,
@@ -42,6 +42,12 @@ impl GrpcJobs {
     }
 }
 
+async fn push<E: Envelope>(storage: RedisStorage<E>, envelope: E) -> Result<(), Status> {
+    job_spool::push(storage, envelope)
+        .await
+        .map_err(|e| Status::unavailable(e.to_string()))
+}
+
 #[tonic::async_trait]
 impl Jobs for GrpcJobs {
     async fn enqueue(
@@ -54,38 +60,34 @@ impl Jobs for GrpcJobs {
             traceparent,
         } = request.into_inner();
         let traceparent = (!traceparent.is_empty()).then_some(traceparent);
-        match queue.as_str() {
-            QUEUE_NOTIFICATIONS => {
+        let Some(queue) = Queue::from_wire(&queue) else {
+            return Err(Status::invalid_argument(format!("unknown queue: {queue}")));
+        };
+        match queue {
+            Queue::Notifications => {
                 push(
                     self.notifications.clone(),
                     NotificationEnvelope::new(payload, traceparent),
                 )
                 .await?;
             }
-            QUEUE_EMAILS => {
+            Queue::Emails => {
                 push(
                     self.emails.clone(),
                     EmailEnvelope::new(payload, traceparent),
                 )
                 .await?;
             }
-            QUEUE_REPAIR => {
+            Queue::Repair => {
                 push(
                     self.repairs.clone(),
                     RepairEnvelope::new(payload, traceparent),
                 )
                 .await?;
             }
-            other => return Err(Status::invalid_argument(format!("unknown queue: {other}"))),
         }
         Ok(Response::new(EnqueueResponse {}))
     }
-}
-
-async fn push<E: Envelope>(storage: RedisStorage<E>, envelope: E) -> Result<(), Status> {
-    job_spool::push(storage, envelope)
-        .await
-        .map_err(|e| Status::unavailable(e.to_string()))
 }
 
 /// Serves `Jobs` (token-gated) plus the standard gRPC health service (open, so
