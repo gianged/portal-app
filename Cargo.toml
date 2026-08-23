@@ -26,6 +26,11 @@ opentelemetry = "0.32"
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
 
+# proc-macro (crates/macros)
+syn = "3"
+quote = "1"
+proc-macro2 = "1"
+
 # backend
 tokio = { version = "1.52", features = ["full"] }
 async-trait = "0.1"

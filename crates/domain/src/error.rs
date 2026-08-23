@@ -130,3 +130,10 @@ pub enum TokenRevocationError {
     #[error("backend error: {0}")]
     Backend(String),
 }
+
+/// [`CacheStore`](crate::ports::cache::CacheStore).
+#[derive(Debug, Error)]
+pub enum CacheError {
+    #[error("backend error: {0}")]
+    Backend(String),
+}

@@ -11,13 +11,18 @@
 //! - [`permissions`] the authz gate ([`Permissions`]) and the tuple writer
 //!   ([`AccessProvisioner`]) that mirrors a state change into the org graph.
 //! - [`events`] [`DomainEvent`] plus the bus that broadcasts and enqueues it.
+//! - [`cache`] which projections are cached and which events drop them.
 //! - [`repair`] post-commit obligations that failed inline, queued for a worker
 //!   to reconcile.
 //! - [`resilience`] the retry, backoff, circuit-breaker, spool, and supervision
 //!   primitives every adapter call is wrapped in.
 //! - [`error`] the boundary [`Error`] the composition roots translate.
 
+// Lets the `macros` derives emit `::application::...` paths inside this crate.
+extern crate self as application;
+
 pub mod bootstrap;
+pub mod cache;
 pub mod commands;
 pub mod error;
 pub mod events;
@@ -26,6 +31,7 @@ pub mod repair;
 pub mod resilience;
 pub mod service;
 
+pub use cache::{CacheInvalidation, CacheLayer, Cacheable};
 pub use error::{Error, Result};
 pub use events::{DomainEvent, EventBus};
 pub use permissions::{AccessProvisioner, Permissions};

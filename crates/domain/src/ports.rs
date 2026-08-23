@@ -1,9 +1,10 @@
 //! Non-repository infrastructure ports: authorization, blob storage, job
-//! queues, pub/sub, presence, rate limiting, mail, rendering, spooling, and
-//! health. One module per port, each with its own error type in
+//! queues, pub/sub, presence, rate limiting, caching, mail, rendering,
+//! spooling, and health. One module per port, each with its own error type in
 //! [`crate::error`], all implemented in `infrastructure`.
 
 pub mod authz_client;
+pub mod cache;
 pub mod event_publisher;
 pub mod event_subscriber;
 pub mod file_storage;

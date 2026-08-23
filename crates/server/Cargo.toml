@@ -17,6 +17,7 @@ application = { path = "../application" }
 infrastructure = { path = "../infrastructure" }
 proto = { path = "../proto" }
 shared = { path = "../shared" }
+macros = { path = "../macros" }
 
 serde = { workspace = true }
 serde_json = { workspace = true }

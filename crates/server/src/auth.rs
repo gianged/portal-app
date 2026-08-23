@@ -4,19 +4,22 @@
 //! are re-resolved per call from Postgres + `OpenFGA`, so deactivation is immediate.
 
 use axum_extra::extract::cookie::{Cookie, SameSite};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{DecodingKey, EncodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use domain::ids::UserId;
+use macros::JwtClaims;
 
 use crate::error::AuthError;
 
 /// Name of the cookie carrying the session JWT.
 pub const SESSION_COOKIE: &str = "portal_session";
 
-#[derive(Debug, Serialize, Deserialize)]
+// Pins HS256 both ways and drops jsonwebtoken's 60s skew default to zero.
+#[derive(Debug, Serialize, Deserialize, JwtClaims)]
+#[jwt(alg = "HS256", require = ["exp", "sub"])]
 struct Claims {
     /// Subject: the authenticated user's id.
     sub: Uuid,
@@ -58,13 +61,10 @@ pub struct TokenService {
 impl TokenService {
     #[must_use]
     pub fn new(secret: &str, ttl_secs: u64, secure: bool) -> Self {
-        let mut validation = Validation::new(Algorithm::HS256);
-        // Strict expiry; jsonwebtoken otherwise grants 60s of clock-skew leeway.
-        validation.leeway = 0;
         Self {
             encoding: EncodingKey::from_secret(secret.as_bytes()),
             decoding: DecodingKey::from_secret(secret.as_bytes()),
-            validation,
+            validation: Claims::jwt_validation(),
             // `ttl_secs` is config-derived (hours * 3600); it fits i64 comfortably.
             ttl: Duration::seconds(i64::try_from(ttl_secs).unwrap_or(i64::MAX)),
             secure,
@@ -82,7 +82,8 @@ impl TokenService {
             ver,
         };
         // HS256 signing with a valid key is infallible; an error here is a startup config bug.
-        jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)
+        claims
+            .jwt_encode(&self.encoding)
             .expect("HS256 encoding of session claims is infallible")
     }
 
@@ -96,13 +97,13 @@ impl TokenService {
     /// Verifies signature + expiry and returns the decoded contents. Tokens
     /// minted before the jti/ver claims existed fail decode and read as invalid.
     pub fn verify(&self, token: &str) -> Result<VerifiedToken, AuthError> {
-        let data = jsonwebtoken::decode::<Claims>(token, &self.decoding, &self.validation)
+        let claims = Claims::jwt_decode(token, &self.decoding, &self.validation)
             .map_err(|_| AuthError::Invalid)?;
         Ok(VerifiedToken {
-            user_id: UserId(data.claims.sub),
-            jti: data.claims.jti,
-            version: data.claims.ver,
-            exp: data.claims.exp,
+            user_id: UserId(claims.sub),
+            jti: claims.jti,
+            version: claims.ver,
+            exp: claims.exp,
         })
     }
 
