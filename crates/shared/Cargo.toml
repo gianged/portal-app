@@ -1,13 +1,13 @@
 [package]
 name = "shared"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-time = { workspace = true, features = ["serde-well-known", "serde-human-readable"] }
+time = { workspace = true, features = ["serde-human-readable", "serde-well-known"] }
 uuid = { workspace = true, features = ["js"] }

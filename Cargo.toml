@@ -1,82 +1,82 @@
 [workspace]
-members = ["crates/*"]
 resolver = "2"
+members = ["crates/*"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
-version = "0.1.0"
-license = "MIT"
+license-file = "LICENSE"
 
 [workspace.dependencies]
+anyhow = "1"
+opentelemetry = "0.32"
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
+opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }
 # core
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-anyhow = "1"
 time = { version = "0.3", features = ["serde"] }
-uuid = { version = "1.23", features = ["v7", "serde"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
-tracing-tree = "0.4"
 # OpenTelemetry OTLP span export (HTTP/protobuf). rustls only via workspace reqwest; never native-tls/openssl.
 tracing-opentelemetry = "0.33"
-opentelemetry = "0.32"
-opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }
-opentelemetry-otlp = { version = "0.32", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-tree = "0.4"
+uuid = { version = "1.23", features = ["serde", "v7"] }
 
+proc-macro2 = "1"
+quote = "1"
 # proc-macro (crates/macros)
 syn = "3"
-quote = "1"
-proc-macro2 = "1"
 
-# backend
-tokio = { version = "1.52", features = ["full"] }
-async-trait = "0.1"
 arc-swap = "1.9"
 argon2 = "0.5"
-password-hash = { version = "0.5", features = ["getrandom"] }
-hmac = "0.13"
-sha2 = "0.11"
-axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
 axum-extra = { version = "0.12", features = ["cookie"] }
+dotenvy = "0.15"
+futures = "0.3"
+hmac = "0.13"
+ipnet = "2"
 # rust_crypto is all-or-nothing; we only use HS256, so the rsa advisory RUSTSEC-2023-0071 is unexploitable.
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
-tower = { version = "0.5", features = ["limit", "load-shed"] }
-tower-http = { version = "0.7", features = ["trace", "cors", "limit", "set-header", "catch-panic", "timeout", "compression-gzip"] }
-ipnet = "2"
-percent-encoding = "2"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "time", "macros", "migrate"] }
-redis = { version = "1.3", features = ["tokio-comp", "connection-manager"] }
-scylla = { version = "1.7", features = ["time-03", "rustls-023"] }
 moka = { version = "0.12", features = ["sync"] }
+password-hash = { version = "0.5", features = ["getrandom"] }
+percent-encoding = "2"
+redis = { version = "1.3", features = ["connection-manager", "tokio-comp"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-futures = "0.3"
-dotenvy = "0.15"
+scylla = { version = "1.7", features = ["rustls-023", "time-03"] }
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "time", "tls-rustls", "uuid"] }
+# backend
+tokio = { version = "1.52", features = ["full"] }
+tower = { version = "0.5", features = ["limit", "load-shed"] }
+tower-http = { version = "0.7", features = ["catch-panic", "compression-gzip", "cors", "limit", "set-header", "timeout", "trace"] }
 
+prost = "0.14"
 # internal gRPC plane (rustls only; protoc drives codegen via tonic-prost-build)
 tonic = "0.14"
-tonic-prost = "0.14"
 tonic-health = "0.14"
+tonic-prost = "0.14"
 tonic-prost-build = "0.14"
-prost = "0.14"
 
 # workers
 apalis = "0.7"
 apalis-redis = "0.7"
-# apalis-redis pins redis 0.32; used only to build its ConnectionManager with timeouts.
-redis032 = { package = "redis", version = "0.32", features = ["tokio-comp", "connection-manager"] }
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "pool", "tokio1", "tokio1-rustls-tls"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
 # PDF rendering; default-features=false drops the heavy html/azul layout stack.
 printpdf = { version = "0", default-features = false }
+# apalis-redis pins redis 0.32; used only to build its ConnectionManager with timeouts.
+redis032 = { package = "redis", version = "0.32", features = ["connection-manager", "tokio-comp"] }
 
+gloo = "0.12"
 # frontend
 leptos = { version = "0.8", features = ["csr"] }
-leptos_router = "0.8"
 leptos_animate = "0.1"
+leptos_router = "0.8"
 stylist = "0.15"
-gloo = "0.12"
-web-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-test = "0.3"
+web-sys = "0.3"

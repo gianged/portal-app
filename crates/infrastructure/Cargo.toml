@@ -1,42 +1,42 @@
 [package]
 name = "infrastructure"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 domain = { path = "../domain" }
 proto = { path = "../proto" }
 
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+opentelemetry_sdk = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 time = { workspace = true }
-uuid = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-tracing-appender = { workspace = true }
-tracing-tree = { workspace = true }
-tracing-opentelemetry = { workspace = true }
-opentelemetry = { workspace = true }
-opentelemetry_sdk = { workspace = true }
-opentelemetry-otlp = { workspace = true }
-async-trait = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
+tracing-tree = { workspace = true }
+uuid = { workspace = true }
 
-sqlx = { workspace = true }
-redis = { workspace = true }
-scylla = { workspace = true }
-moka = { workspace = true }
-hmac = { workspace = true }
-sha2 = { workspace = true }
-percent-encoding = { workspace = true }
-reqwest = { workspace = true }
-futures = { workspace = true }
 apalis = { workspace = true }
 apalis-redis = { workspace = true }
-redis032 = { workspace = true }
+futures = { workspace = true }
+hmac = { workspace = true }
 lettre = { workspace = true }
+moka = { workspace = true }
+percent-encoding = { workspace = true }
 printpdf = { workspace = true }
+redis = { workspace = true }
+redis032 = { workspace = true }
+reqwest = { workspace = true }
+scylla = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }

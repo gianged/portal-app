@@ -1,23 +1,23 @@
 [package]
 name = "application"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 domain = { path = "../domain" }
 macros = { path = "../macros" }
 
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-time = { workspace = true }
-uuid = { workspace = true }
-tracing = { workspace = true }
-async-trait = { workspace = true }
-tokio = { workspace = true }
 arc-swap = { workspace = true }
 argon2 = { workspace = true }
+async-trait = { workspace = true }
 password-hash = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

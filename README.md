@@ -35,20 +35,20 @@ Full-stack Rust — an Axum HTTP/WebSocket backend, a Leptos WebAssembly fronten
 
 ## Tech stack
 
-| Layer | Choice |
-| --- | --- |
-| Language | Rust (edition 2024, MSRV 1.94) |
-| HTTP / WebSocket | Axum + Tokio |
-| Frontend | Leptos (CSR) compiled to WebAssembly, built with Trunk |
-| Primary database | PostgreSQL via SQLx |
-| Chat history | ScyllaDB (Cassandra-compatible) |
-| Sessions, pub-sub, presence, rate limit | Redis |
-| Authorization | OpenFGA (ReBAC) |
-| Background jobs | Apalis |
-| Internal RPC | gRPC (tonic + prost) between server and workers |
-| File storage | Local filesystem |
-| Observability | tracing + tracing-subscriber |
-| TLS | rustls |
+| Layer                                   | Choice                                                 |
+| --------------------------------------- | ------------------------------------------------------ |
+| Language                                | Rust (edition 2024, MSRV 1.94)                         |
+| HTTP / WebSocket                        | Axum + Tokio                                           |
+| Frontend                                | Leptos (CSR) compiled to WebAssembly, built with Trunk |
+| Primary database                        | PostgreSQL via SQLx                                    |
+| Chat history                            | ScyllaDB (Cassandra-compatible)                        |
+| Sessions, pub-sub, presence, rate limit | Redis                                                  |
+| Authorization                           | OpenFGA (ReBAC)                                        |
+| Background jobs                         | Apalis                                                 |
+| Internal RPC                            | gRPC (tonic + prost) between server and workers        |
+| File storage                            | Local filesystem                                       |
+| Observability                           | tracing + tracing-subscriber                           |
+| TLS                                     | rustls                                                 |
 
 ## Architecture
 
@@ -78,8 +78,8 @@ Two runtime processes — **server** (HTTP/WebSocket) and **workers** (backgroun
 - Docker + Docker Compose
 - `protoc` (Protocol Buffers compiler) — `crates/proto`'s build script shells out to it (`apt install protobuf-compiler` / `winget install protobuf` / `brew install protobuf`)
 - [cargo-make](https://github.com/sagiegurari/cargo-make): `cargo install cargo-make --locked`
-- [Trunk](https://trunkrs.dev): `cargo install trunk` *(only for host-run frontend)*
-- [sqlx-cli](https://crates.io/crates/sqlx-cli): `cargo install sqlx-cli --no-default-features --features rustls,postgres` *(only for schema changes)*
+- [Trunk](https://trunkrs.dev): `cargo install trunk` _(only for host-run frontend)_
+- [sqlx-cli](https://crates.io/crates/sqlx-cli): `cargo install sqlx-cli --no-default-features --features rustls,postgres` _(only for schema changes)_
 
 ## Quick start (local)
 
@@ -112,52 +112,52 @@ All runtime config is via environment variables; `.env.example` is the full, com
 
 Generate each with `openssl rand -hex 32`. These are placeholders in `.env.example` and must not ship as-is.
 
-| Variable | Purpose |
-| --- | --- |
-| `JWT_SECRET` | Signs session tokens (min 32 bytes). |
-| `STORAGE_SIGNING_SECRET` | Signs presigned file-download URLs (distinct from `JWT_SECRET`). |
-| `INTERNAL_GRPC_TOKEN` | Shared bearer token gating the internal gRPC plane (min 32 bytes). Required at boot for both server and workers. |
-| `REDIS_PASSWORD` | Redis auth — also embedded in `REDIS_URL`. Never expose Redis unauthenticated. |
-| `OPENFGA_BEARER_TOKEN` | OpenFGA API auth — required in production (see below). |
-| `POSTGRES_PASSWORD` | Database password (containerized Postgres). |
+| Variable                 | Purpose                                                                                                          |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `JWT_SECRET`             | Signs session tokens (min 32 bytes).                                                                             |
+| `STORAGE_SIGNING_SECRET` | Signs presigned file-download URLs (distinct from `JWT_SECRET`).                                                 |
+| `INTERNAL_GRPC_TOKEN`    | Shared bearer token gating the internal gRPC plane (min 32 bytes). Required at boot for both server and workers. |
+| `REDIS_PASSWORD`         | Redis auth — also embedded in `REDIS_URL`. Never expose Redis unauthenticated.                                   |
+| `OPENFGA_BEARER_TOKEN`   | OpenFGA API auth — required in production (see below).                                                           |
+| `POSTGRES_PASSWORD`      | Database password (containerized Postgres).                                                                      |
 
 ### Core connection settings
 
-| Variable | Example | Purpose |
-| --- | --- | --- |
-| `DATABASE_URL` | `postgres://portal:portal@localhost:5432/portal` | PostgreSQL connection string. |
-| `REDIS_URL` | `redis://:<pw>@localhost:6379` | Redis connection (sessions, pub-sub, presence, rate limit). |
-| `SCYLLA_HOSTS`, `SCYLLA_KEYSPACE` | `localhost:9042`, `portal_chat` | Chat-history backend. |
-| `OPENFGA_API_URL`, `OPENFGA_STORE_ID` | `http://localhost:8088` | Authorization service. `STORE_ID` is populated by bootstrap. |
-| `SERVER_HOST`, `SERVER_PORT` | `0.0.0.0`, `8090` | Backend bind address. |
+| Variable                              | Example                                          | Purpose                                                      |
+| ------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------ |
+| `DATABASE_URL`                        | `postgres://portal:portal@localhost:5432/portal` | PostgreSQL connection string.                                |
+| `REDIS_URL`                           | `redis://:<pw>@localhost:6379`                   | Redis connection (sessions, pub-sub, presence, rate limit).  |
+| `SCYLLA_HOSTS`, `SCYLLA_KEYSPACE`     | `localhost:9042`, `portal_chat`                  | Chat-history backend.                                        |
+| `OPENFGA_API_URL`, `OPENFGA_STORE_ID` | `http://localhost:8088`                          | Authorization service. `STORE_ID` is populated by bootstrap. |
+| `SERVER_HOST`, `SERVER_PORT`          | `0.0.0.0`, `8090`                                | Backend bind address.                                        |
 
 ### Internal gRPC plane (server ↔ workers)
 
-| Variable | Example | Purpose |
-| --- | --- | --- |
-| `SERVER_GRPC_ADDR` | `0.0.0.0:50051` | Server query-plane bind address. |
-| `WORKERS_GRPC_ADDR` | `0.0.0.0:50052` | Workers job-ingest bind address. |
-| `WORKERS_GRPC_URL` | `http://127.0.0.1:50052` | Where the server dials the workers' ingest (primary job-dispatch hop). |
-| `INTERNAL_GRPC_TOKEN` | *(secret)* | Shared bearer token for both planes — see secrets above. |
+| Variable              | Example                  | Purpose                                                                |
+| --------------------- | ------------------------ | ---------------------------------------------------------------------- |
+| `SERVER_GRPC_ADDR`    | `0.0.0.0:50051`          | Server query-plane bind address.                                       |
+| `WORKERS_GRPC_ADDR`   | `0.0.0.0:50052`          | Workers job-ingest bind address.                                       |
+| `WORKERS_GRPC_URL`    | `http://127.0.0.1:50052` | Where the server dials the workers' ingest (primary job-dispatch hop). |
+| `INTERNAL_GRPC_TOKEN` | _(secret)_               | Shared bearer token for both planes — see secrets above.               |
 
 The plane is internal-only: keep both ports firewalled from anything that is not the server/workers pair.
 
 ### External read API (`/api/ext/v1`)
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `EXT_RATE_LIMIT` | `60` | Per-service-account-key request ceiling per rate-limit window. |
-| `EXT_IP_RATE_LIMIT` | `120` | Per-IP ceiling applied before key auth (several keys may share one host). |
+| Variable            | Default | Purpose                                                                   |
+| ------------------- | ------- | ------------------------------------------------------------------------- |
+| `EXT_RATE_LIMIT`    | `60`    | Per-service-account-key request ceiling per rate-limit window.            |
+| `EXT_IP_RATE_LIMIT` | `120`   | Per-IP ceiling applied before key auth (several keys may share one host). |
 
 ### Storage, auth, and behavior
 
-| Variable | Example | Purpose |
-| --- | --- | --- |
-| `STORAGE_ROOT` | `./storage/uploads` | Directory where uploads are written — use an absolute path on a persistent volume in production. |
-| `STORAGE_PUBLIC_BASE` | `http://localhost:8090/api/v1` | Public base for signed URLs — **must include `/api/v1`**. |
-| `SESSION_TTL_HOURS` | `24` | Session lifetime. |
-| `HEALTH_PROBE_INTERVAL_SECS` | `5` | How often backends are probed (drives circuit breakers and `/readyz`). |
-| `RUST_LOG` | `info,portal=debug` | Log filter. |
+| Variable                     | Example                        | Purpose                                                                                          |
+| ---------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------ |
+| `STORAGE_ROOT`               | `./storage/uploads`            | Directory where uploads are written — use an absolute path on a persistent volume in production. |
+| `STORAGE_PUBLIC_BASE`        | `http://localhost:8090/api/v1` | Public base for signed URLs — **must include `/api/v1`**.                                        |
+| `SESSION_TTL_HOURS`          | `24`                           | Session lifetime.                                                                                |
+| `HEALTH_PROBE_INTERVAL_SECS` | `5`                            | How often backends are probed (drives circuit breakers and `/readyz`).                           |
+| `RUST_LOG`                   | `info,portal=debug`            | Log filter.                                                                                      |
 
 ### Network access gate
 
@@ -201,27 +201,27 @@ cargo make down    # stop it, keeping data volumes
 
 ## Ports
 
-| Service | Container port | Host port (env override) | Notes |
-| --- | --- | --- | --- |
-| Backend server | 8090 | `8090` (`SERVER_HOST_PORT`) | REST + WebSocket + files + health |
-| Server gRPC | 50051 | `50051` (`SERVER_GRPC_HOST_PORT`) | Internal query plane — token-gated, keep firewalled |
-| Workers gRPC | 50052 | — (not published) | Internal job ingest; host-run dev binds 50052 directly |
-| Frontend (nginx) | 80 | `80` (`FRONTEND_HOST_PORT`) | Full-stack compose only |
-| Frontend dev (Trunk) | 8081 | `8081` (`FRONTEND_DEV_PORT`) | Host-run quick start only |
-| PostgreSQL | 5432 | `5432` (`POSTGRES_HOST_PORT`) | |
-| Redis | 6379 | `6379` (`REDIS_HOST_PORT`) | |
-| ScyllaDB | 9042 | `9042` (`SCYLLA_HOST_PORT`) | CQL |
-| OpenFGA HTTP | 8080 | `8088` (`OPENFGA_HTTP_HOST_PORT`) | OpenFGA's own container port; host 8088 keeps it distinct |
-| OpenFGA gRPC | 8081 | `8089` (`OPENFGA_GRPC_HOST_PORT`) | |
+| Service              | Container port | Host port (env override)          | Notes                                                     |
+| -------------------- | -------------- | --------------------------------- | --------------------------------------------------------- |
+| Backend server       | 8090           | `8090` (`SERVER_HOST_PORT`)       | REST + WebSocket + files + health                         |
+| Server gRPC          | 50051          | `50051` (`SERVER_GRPC_HOST_PORT`) | Internal query plane — token-gated, keep firewalled       |
+| Workers gRPC         | 50052          | — (not published)                 | Internal job ingest; host-run dev binds 50052 directly    |
+| Frontend (nginx)     | 80             | `80` (`FRONTEND_HOST_PORT`)       | Full-stack compose only                                   |
+| Frontend dev (Trunk) | 8081           | `8081` (`FRONTEND_DEV_PORT`)      | Host-run quick start only                                 |
+| PostgreSQL           | 5432           | `5432` (`POSTGRES_HOST_PORT`)     |                                                           |
+| Redis                | 6379           | `6379` (`REDIS_HOST_PORT`)        |                                                           |
+| ScyllaDB             | 9042           | `9042` (`SCYLLA_HOST_PORT`)       | CQL                                                       |
+| OpenFGA HTTP         | 8080           | `8088` (`OPENFGA_HTTP_HOST_PORT`) | OpenFGA's own container port; host 8088 keeps it distinct |
+| OpenFGA gRPC         | 8081           | `8089` (`OPENFGA_GRPC_HOST_PORT`) |                                                           |
 
 ## Operations
 
 ### Health endpoints
 
-| Endpoint | Meaning | Behavior |
-| --- | --- | --- |
-| `GET /healthz` | Liveness | Always `200 "ok"`, dependency-free. Use for orchestrator liveness probes. |
-| `GET /readyz` | Readiness | Per-backend JSON status; returns `503` if any backend is down, `200` otherwise. Use for load-balancer drain. |
+| Endpoint       | Meaning   | Behavior                                                                                                     |
+| -------------- | --------- | ------------------------------------------------------------------------------------------------------------ |
+| `GET /healthz` | Liveness  | Always `200 "ok"`, dependency-free. Use for orchestrator liveness probes.                                    |
+| `GET /readyz`  | Readiness | Per-backend JSON status; returns `503` if any backend is down, `200` otherwise. Use for load-balancer drain. |
 
 Readiness is driven by per-backend circuit breakers, probed every `HEALTH_PROBE_INTERVAL_SECS`.
 
@@ -257,13 +257,13 @@ CI builds with `SQLX_OFFLINE` against the committed `.sqlx/` cache — commit th
 
 ## Testing
 
-| Tier | Location | Tool |
-| --- | --- | --- |
-| Unit | `crates/*/src/` `#[cfg(test)]` | `cargo test` |
-| Integration | `crates/server/tests/`, `crates/application/tests/` | `testcontainers` (real Postgres / Redis / Scylla / OpenFGA) |
-| Frontend component | `crates/frontend/tests/` | `wasm-bindgen-test` |
-| End-to-end browser | `e2e/` | browser automation against a running stack |
-| Load | `loadtest/` | Go harness — login, API mix, WebSocket chat scenarios (see its README) |
+| Tier               | Location                                            | Tool                                                                   |
+| ------------------ | --------------------------------------------------- | ---------------------------------------------------------------------- |
+| Unit               | `crates/*/src/` `#[cfg(test)]`                      | `cargo test`                                                           |
+| Integration        | `crates/server/tests/`, `crates/application/tests/` | `testcontainers` (real Postgres / Redis / Scylla / OpenFGA)            |
+| Frontend component | `crates/frontend/tests/`                            | `wasm-bindgen-test`                                                    |
+| End-to-end browser | `e2e/`                                              | browser automation against a running stack                             |
+| Load               | `loadtest/`                                         | Go harness — login, API mix, WebSocket chat scenarios (see its README) |
 
 ```bash
 cargo make test            # whole workspace
@@ -274,4 +274,4 @@ CI runs on GitHub Actions; every PR and push to `master` is gated on formatting,
 
 ## License
 
-MIT.
+[MITNC-1.0](LICENSE).
